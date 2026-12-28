@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { secretFindings, secretScanState } from '../db/schema/secret-findings'
@@ -449,4 +450,81 @@ it('treats a double-click as one request', async () => {
   const { id } = db.select().from(secretFindings).get()!
   await Promise.all([secretScanService.redactFinding(id), secretScanService.redactFinding(id)])
   expect(await readFile(file, 'utf-8')).toMatch(/^\[.*\]\n/)
+})
+
+const redactJson = async (data: object, source?: string): Promise<Record<string, unknown>> => {
+  if (source) {
+    vi.mocked(secretScanService.getCustomPatterns).mockReturnValue([
+      { id: 'c', label: 'C', source, flags: '', severity: 'high', redactLabel: 'C', enabled: true }
+    ] as ReturnType<typeof secretScanService.getCustomPatterns>)
+  }
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, JSON.stringify(data))
+  await scanWithRealState(file)
+  await secretScanService.redactFindings()
+  return JSON.parse(await readFile(file, 'utf-8'))
+}
+const open = (): number =>
+  db
+    .select()
+    .from(secretFindings)
+    .all()
+    .filter((row) => row.status === 'found').length
+
+it('replaces every copy of a secret a greedy pattern runs over', async () => {
+  expect(await redactJson({ a: 'zz-1', b: { c: 'zz-1' }, t: 'kept' }, 'zz-.*')).toEqual({
+    a: '[C]',
+    b: { c: '[C]' },
+    t: 'kept'
+  })
+})
+
+it('replaces a secret used as a key', async () => {
+  const after = await redactJson({ 'zz-1': 'ok', t: 'kept' }, 'zz-.*')
+  expect(JSON.stringify(after)).not.toContain('zz-1')
+  expect(after.t).toBe('kept')
+})
+
+it('keeps a finding open while one of its matches is still on the line', async () => {
+  expect(await redactJson({ count: 12345, text: '12345' }, '12345')).toEqual({
+    count: 12345,
+    text: '[C]'
+  })
+  expect(open()).toBeGreaterThan(0)
+})
+
+it('redacts a whole JSON password and does not report its label again', async () => {
+  const after = await redactJson({ password: 'abcdefghijklmnopqrst1234' })
+  expect(after.password).toMatch(/^\[REDACTED-[\w-]+\]$/)
+  expect(await secretScanService.scanFile(join(dir, 'a.jsonl'))).toBe(0)
+})
+
+it('removes the body of a private key that was cut off', async () => {
+  const body = Array(3).fill('MIIEabc123'.repeat(6)).join('\n')
+  const text = `-----BEGIN RSA PRIVATE KEY-----\n${body}\nMIIE`
+  expect((await redactJson({ text })).text).toBe('[REDACTED-private-key]')
+})
+
+it('leaves a file alone when it changes during redaction', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, KEY)
+  await scanWithRealState(file)
+  const find = secretScanService._patternFinder
+  const spy = vi.spyOn(secretScanService, '_patternFinder').mockImplementation(() => {
+    appendFileSync(file, '\nnew message')
+    return find.call(secretScanService)
+  })
+  expect(await secretScanService.redactFindings()).toBe(0)
+  spy.mockRestore()
+  expect(await readFile(file, 'utf-8')).toBe(`${KEY}\nnew message`)
+  expect(await readdir(dir)).toEqual(['a.jsonl'])
+})
+
+it('skips files changed since the cutoff when cleaning automatically', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, KEY)
+  await scanWithRealState(file)
+  expect(await secretScanService.redactFindings(new Date(Date.now() - 60_000))).toBe(0)
+  expect(await readFile(file, 'utf-8')).toBe(KEY)
+  expect(await secretScanService.redactFindings(new Date(Date.now() + 60_000))).toBe(1)
 })

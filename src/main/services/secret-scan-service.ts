@@ -491,7 +491,7 @@ const PATTERN_DEFS: PatternDef[] = [
     id: 'private-key',
     label: 'Private Key',
     source:
-      '-----BEGIN\\s+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----(?:[^-]*(?:-(?!----)[^-]*)*-----END [A-Z ]*PRIVATE KEY-----)?',
+      '-----BEGIN\\s+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----(?:[^-]*(?:-(?!----)[^-]*)*-----END [A-Z ]*PRIVATE KEY-----|(?:(?:\\\\[nr]|\\s)+[A-Za-z0-9+/=]{40,})+(?:(?:\\\\[nr]|\\s)+[A-Za-z0-9+/=]+)?)?',
     flags: '',
     severity: 'critical',
     redactLabel: 'REDACTED-private-key'
@@ -584,7 +584,7 @@ const PATTERN_DEFS: PatternDef[] = [
   {
     id: 'json-config-password',
     label: 'JSON/Config Password',
-    source: '(?:password|passwd|pwd)(?:[\\\\]*")?\\s*:\\s*(?:[\\\\]*")?\\s*[^\\\\s"\\\\\\\\]{8,}',
+    source: '(?:password|passwd|pwd)(?:[\\\\]*")?\\s*:\\s*(?:[\\\\]*")?\\s*[^\\s"\\\\]{8,}',
     flags: 'i',
     severity: 'high',
     redactLabel: 'REDACTED-config-password'
@@ -657,28 +657,61 @@ function escapeAround(line: string, at: number): { start: number; end: number } 
   return null
 }
 
+/** True when a match is only an earlier redaction, such as "password":"[REDACTED-...]". */
+function isRedactionLabel(text: string, pattern: PatternDef): boolean {
+  if (!text.includes('[REDACTED-')) return false
+  return !new RegExp(pattern.source, pattern.flags).test(text.replace(/\[REDACTED-[\w-]+\]/g, ''))
+}
+
 /**
  * Where a pattern's secrets are on a line. In JSON a match is cut to the first value it touches, so
- * quotes, keys and later fields such as the timestamp always survive.
+ * quotes and later fields such as the timestamp survive, and the search goes on right after it.
+ * `complete` is false when a match has no text to replace, such as a bare number.
  */
-function secretRanges(line: string, pattern: PatternDef, strings: JsonString[] | null): Range[] {
+function secretRanges(
+  line: string,
+  pattern: PatternDef,
+  strings: JsonString[] | null
+): { ranges: Range[]; complete: boolean } {
   const label = `[${JSON.stringify(pattern.redactLabel || pattern.label).slice(1, -1)}]`
-  return [...line.matchAll(makeGlobalRegex(pattern))].flatMap((match) => {
-    if (!match[0]) return []
-    let start = match.index
-    let end = start + match[0].length
-    if (strings) {
-      const touched = strings.filter((text) => text.start < end && start < text.end)
-      const text = touched.find((candidate) => !candidate.isKey) ?? touched[0]
-      if (!text) return []
-      start = Math.max(start, text.start)
-      end = Math.min(end, text.end)
-      // Never split an escape.
-      start = escapeAround(line, start)?.start ?? start
-      end = escapeAround(line, end)?.end ?? end
+  const regex = makeGlobalRegex(pattern)
+  const ranges: Range[] = []
+  let complete = true
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(line)) !== null) {
+    if (!match[0]) {
+      regex.lastIndex++
+      continue
     }
-    return [{ start, end, label }]
-  })
+    const from = match.index
+    const to = from + match[0].length
+    if (isRedactionLabel(match[0], pattern)) continue
+    if (!strings) {
+      ranges.push({ start: from, end: to, label })
+      continue
+    }
+    const touched = strings.filter((text) => text.start < to && from < text.end)
+    const value = touched.find((text) => !text.isKey)
+    // Built-in patterns only use a key to recognise the value; a custom one may be after the key.
+    const targets = new Set(
+      pattern.id.startsWith('custom:') ? [touched[0], value] : [value ?? touched[0]]
+    )
+    if (!touched.length) complete = false
+    for (const text of targets) {
+      if (!text) continue
+      const start = Math.max(from, text.start)
+      const end = Math.min(to, text.end)
+      // Never split an escape.
+      const range = {
+        start: escapeAround(line, start)?.start ?? start,
+        end: escapeAround(line, end)?.end ?? end,
+        label
+      }
+      ranges.push(range)
+      regex.lastIndex = Math.max(range.end, from + 1)
+    }
+  }
+  return { ranges, complete }
 }
 
 /** Join overlapping ranges, so no part of either secret is left behind. */
@@ -722,31 +755,31 @@ function redactContent(
     if (line === undefined) continue
     const lineIsJson = isJson(line)
     const strings = wholeJson || lineIsJson ? jsonStrings(line) : null
-    const rangesOf = (type: string): Range[] => {
+    const rangesOf = (type: string): ReturnType<typeof secretRanges> => {
       const pattern = findPattern(type)
-      return pattern ? secretRanges(line, pattern, strings) : []
+      return pattern ? secretRanges(line, pattern, strings) : { ranges: [], complete: false }
     }
 
     const wanted: Range[] = []
     const rows: FindingRow[] = []
     for (const [type, typeRows] of byType) {
-      const ranges = rangesOf(type)
+      const { ranges, complete } = rangesOf(type)
       wanted.push(...ranges)
-      if (ranges.length) rows.push(...typeRows)
+      if (ranges.length && complete) rows.push(...typeRows)
     }
     let merged = mergeRanges(wanted)
     const waiting = [...(othersByLine.get(lineNumber) ?? [])].map(([type, typeRows]) => ({
       typeRows,
-      ranges: rangesOf(type)
+      ...rangesOf(type)
     }))
     for (;;) {
       const i = waiting.findIndex(({ ranges }) =>
         ranges.some((r) => merged.some((m) => m.start < r.end && r.start < m.end))
       )
       if (i < 0) break
-      const [{ typeRows, ranges }] = waiting.splice(i, 1)
+      const [{ typeRows, ranges, complete }] = waiting.splice(i, 1)
       merged = mergeRanges([...merged, ...ranges])
-      rows.push(...typeRows)
+      if (complete) rows.push(...typeRows)
     }
     let result = ''
     let end = 0
@@ -1069,8 +1102,8 @@ export const secretScanService = {
     const mode = (settingsService.getSetting('secret_scan_mode') || 'monitor') as SecretScanMode
 
     // Also retries findings an earlier scan could not redact, such as in a file that was in use.
-    if (mode === 'auto-clean') {
-      const redactedCount = await this.redactFindings()
+    if (mode === 'auto-clean' && this._isScanning) {
+      const redactedCount = await this.redactFindings(todayMidnight)
       result.redacted = redactedCount
     }
 
@@ -1138,6 +1171,7 @@ export const secretScanService = {
             regex.lastIndex++ // an empty match would repeat forever
             continue
           }
+          if (isRedactionLabel(match[0], patternDef)) continue
           findings.push({
             sourceFile: filePath,
             lineNumber: i + 1,
@@ -1213,8 +1247,11 @@ export const secretScanService = {
     return findings.filter((finding) => finding.status === 'found').length
   },
 
-  /** Redact all unredacted findings in-place using atomic file operations */
-  redactFindings(): Promise<number> {
+  /**
+   * Redact all unredacted findings in-place using atomic file operations, or only those in files
+   * last changed before `olderThan`.
+   */
+  redactFindings(olderThan?: Date): Promise<number> {
     return this._exclusive(async () => {
       const unredacted = getDb()
         .select()
@@ -1234,7 +1271,7 @@ export const secretScanService = {
       let totalRedacted = 0
       for (const [filePath, findings] of byFile) {
         try {
-          const redacted = await this._redactInFile(filePath, findings)
+          const redacted = await this._redactInFile(filePath, findings, olderThan)
           totalRedacted += redacted
           if (redacted < findings.length) {
             log.warn(
@@ -1255,9 +1292,10 @@ export const secretScanService = {
   },
 
   /** Rewrite one file without the findings' secrets; returns how many are really gone. */
-  async _redactInFile(filePath: string, findings: FindingRow[]): Promise<number> {
+  async _redactInFile(filePath: string, findings: FindingRow[], olderThan?: Date): Promise<number> {
     const db = getDb()
     const before = await stat(filePath)
+    if (olderThan && before.mtime >= olderThan) return 0
     const content = await readFile(filePath, 'utf-8')
     const ids = new Set(findings.map((f) => f.id))
     const others = db
@@ -1267,13 +1305,18 @@ export const secretScanService = {
       .all()
       .filter((f) => !ids.has(f.id))
     const result = redactContent(content, findings, others, this._patternFinder())
-    if (result.redacted.length === 0) return 0
+    if (result.content === content) return 0
     const redactedCount = result.redacted.filter((f) => ids.has(f.id)).length
 
     // Atomic write
     const tmpPath = `${filePath}.tmp`
     try {
       await writeFile(tmpPath, result.content, 'utf-8')
+      // Saving over text written since it was read would lose that text, and its tracked time.
+      const current = await stat(filePath)
+      if (current.mtimeMs !== before.mtimeMs || current.size !== before.size) {
+        throw new Error('The file is in use; try again later')
+      }
       await rename(tmpPath, filePath)
     } catch (err) {
       // Never leave a copy that no scan looks at.
@@ -1463,7 +1506,12 @@ export const secretScanService = {
               )
             )
             .get()
-          if (elsewhere) throw new Error(changed)
+          const pattern = this._patternFinder()(finding.secretType)
+          const lines = (await readFile(finding.sourceFile, 'utf-8')).split('\n')
+          const line = lines[finding.lineNumber - 1] ?? ''
+          if (elsewhere || !pattern || secretRanges(line, pattern, null).ranges.length) {
+            throw new Error(changed)
+          }
           return
         }
         if (!(await this._redactInFile(finding.sourceFile, sameLine))) {
