@@ -41,6 +41,7 @@ export const fileWatcherService = {
   _debounceTimers: new Map<string, ReturnType<typeof setTimeout>>(),
   _pendingCodexFiles: new Set<string>(),
   _attributedMappingRevision: -1,
+  _unassignedKey: null as string | null,
   _knownDirs: new Set<string>(),
 
   async start(mainWindow: BrowserWindow): Promise<void> {
@@ -261,9 +262,15 @@ export const fileWatcherService = {
       // Run incremental scan filtered to just this project's files
       const result = await sessionService.scanSessions(undefined, [projectDirName])
       const mappingRevision = projectFolderMappingRevision()
-      if (result.updatedFiles > 0 || mappingRevision !== this._attributedMappingRevision) {
+      // The key also catches sessions saved by a failed scan or a history recheck.
+      if (
+        result.updatedFiles > 0 ||
+        mappingRevision !== this._attributedMappingRevision ||
+        clientProjectService.unassignedSessionsKey() !== this._unassignedKey
+      ) {
         clientProjectService.attributeSessions()
         this._attributedMappingRevision = mappingRevision
+        this._unassignedKey = clientProjectService.unassignedSessionsKey()
       }
 
       // Pick up any new git commits for THIS project only, then correlate.

@@ -12,6 +12,7 @@ vi.mock('./client-project-service', () => ({
   clientProjectService: {
     autoCreateProject: vi.fn(),
     attributeSessions: vi.fn(),
+    unassignedSessionsKey: vi.fn(() => '0'),
     findProjectByDirectory: vi.fn(),
     setDiscoveredProjectListener: vi.fn()
   }
@@ -226,6 +227,7 @@ it('matches sessions to projects only after a scan or folder link changed someth
     return fileWatcherService._runIncrementalScan('C--repo')
   }
   fileWatcherService._attributedMappingRevision = projectFolderMappingRevision()
+  fileWatcherService._unassignedKey = '0'
   await scan(0)
   expect(attribute).not.toHaveBeenCalled()
   await scan(1)
@@ -235,4 +237,10 @@ it('matches sessions to projects only after a scan or folder link changed someth
   expect(attribute).toHaveBeenCalledTimes(2)
   await scan(0)
   expect(attribute).toHaveBeenCalledTimes(2)
+  // Sessions a failed scan or a history recheck saved without matching them.
+  vi.mocked(clientProjectService.unassignedSessionsKey).mockReturnValue('1')
+  await scan(0)
+  expect(attribute).toHaveBeenCalledTimes(3)
+  await scan(0)
+  expect(attribute).toHaveBeenCalledTimes(3)
 })

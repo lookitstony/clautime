@@ -83,12 +83,15 @@ export function SessionsPage(): React.JSX.Element {
       document.removeEventListener('visibilitychange', refreshDate)
     }
   }, [timeZone])
-  const { data: machines } = useSourceMachines()
+  const { data: machines, isPending: machinesPending } = useSourceMachines()
   const baseFilters = toSessionFilters(timeZone)
   // Which computer a session came from only matters once there is more than one.
   const filters =
     (machines?.length ?? 0) > 1 ? { ...baseFilters, includeSourceMachines: true } : baseFilters
-  const { data: rawSessions, isLoading, error } = useSessions(filters)
+  // Waiting for the computer count avoids loading the whole list twice.
+  const sessionsQuery = useSessions(filters, { enabled: !machinesPending })
+  const { data: rawSessions, error } = sessionsQuery
+  const isLoading = machinesPending || sessionsQuery.isLoading
   const { data: clients } = useClients()
   const { data: allProjects } = useProjects()
 

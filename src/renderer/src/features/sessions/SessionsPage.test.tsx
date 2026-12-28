@@ -297,6 +297,32 @@ describe('SessionsPage', () => {
       expect(await screen.findByLabelText('Filter by source machine')).toBeInTheDocument()
     })
 
+    it('loads the list once, after it knows how many computers there are', async () => {
+      stubApi(mockSessions)
+      let resolve!: (value: unknown) => void
+      const list = vi.fn(() => new Promise((done) => (resolve = done)))
+      ;(window.api as unknown as Record<string, unknown>).machines = { list }
+      render(<SessionsPage />, { wrapper: createWrapper() })
+      await waitFor(() => expect(list).toHaveBeenCalled())
+      expect(window.api.sessions.getAll).not.toHaveBeenCalled()
+      expect(screen.queryByText('No Sessions Found')).not.toBeInTheDocument()
+      resolve({ success: true, data: machines })
+      await waitFor(() =>
+        expect(window.api.sessions.getAll).toHaveBeenCalledExactlyOnceWith({
+          includeSourceMachines: true
+        })
+      )
+    })
+
+    it('still loads sessions when the computer list cannot be read', async () => {
+      stubApi(mockSessions)
+      ;(window.api as unknown as Record<string, unknown>).machines = {
+        list: vi.fn().mockResolvedValue({ success: false, error: { code: 'X', message: 'no' } })
+      }
+      render(<SessionsPage />, { wrapper: createWrapper() })
+      await waitFor(() => expect(window.api.sessions.getAll).toHaveBeenCalledWith({}))
+    })
+
     it('leaves the unfiltered session query without a machine key', async () => {
       stubApi(mockSessions)
       render(<SessionsPage />, { wrapper: createWrapper() })

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { secretFindings, secretScanState } from '../db/schema/secret-findings'
@@ -111,3 +111,25 @@ it('keeps the previous findings and leaves the file unscanned when a write fails
   expect(db.select().from(secretFindings).all()).toHaveLength(1)
   expect(db.select().from(secretScanState).all()).toHaveLength(0)
 })
+
+it.each(['all', 'one'])(
+  'does not bring back secrets redacted while the file is being scanned (%s)',
+  async (mode) => {
+    const file = join(dir, 'a.jsonl')
+    await writeFile(file, [KEY, ...Array(3000).fill('ordinary text '.repeat(60))].join('\n'))
+    await secretScanService.scanFile(file, state)
+    const { id } = db.select().from(secretFindings).get()!
+    const scan = secretScanService.scanFile(file, state)
+    const redact =
+      mode === 'all' ? secretScanService.redactFindings() : secretScanService.redactFinding(id)
+    await Promise.all([scan, redact])
+    const inFile = (await readFile(file, 'utf-8')).includes(KEY)
+    const found = db
+      .select()
+      .from(secretFindings)
+      .all()
+      .filter((row) => row.status === 'found')
+    expect(found).toHaveLength(inFile ? 1 : 0)
+    if (mode === 'all') expect(inFile).toBe(false)
+  }
+)

@@ -742,6 +742,14 @@ export const secretScanService = {
   _isScanning: false,
   _isRedacting: false, // F06: guard against concurrent redaction
   _activeScanPromise: null as Promise<SecretScanResult> | null,
+  _fileWork: Promise.resolve() as Promise<unknown>,
+
+  /** Scanning a file and redacting must not overlap, or one saves over the other's results. */
+  _exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this._fileWork.then(work)
+    this._fileWork = run.catch(() => {})
+    return run
+  },
 
   /**
    * Start hourly scanning. The initial scan is deferred ~90s after startup AND
@@ -926,7 +934,11 @@ export const secretScanService = {
    * Scan a single file for secrets — works independently of _isScanning (F07). Replaces the file's
    * findings, and records its scan state when given, in one transaction.
    */
-  async scanFile(filePath: string, state?: { mtime: Date; size: number }): Promise<number> {
+  scanFile(filePath: string, state?: { mtime: Date; size: number }): Promise<number> {
+    return this._exclusive(() => this._scanFileInner(filePath, state))
+  },
+
+  async _scanFileInner(filePath: string, state?: { mtime: Date; size: number }): Promise<number> {
     const content = await readFile(filePath, 'utf-8')
     const lines = content.split('\n')
     const db = getDb()
@@ -1011,7 +1023,10 @@ export const secretScanService = {
       return 0
     }
     this._isRedacting = true
+    return this._exclusive(() => this._redactFindingsInner())
+  },
 
+  async _redactFindingsInner(): Promise<number> {
     try {
       const db = getDb()
       const unredacted = db
@@ -1218,7 +1233,10 @@ export const secretScanService = {
       return
     }
     this._isRedacting = true
+    return this._exclusive(() => this._redactFindingInner(id))
+  },
 
+  async _redactFindingInner(id: number): Promise<void> {
     try {
       const db = getDb()
       const finding = db.select().from(secretFindings).where(eq(secretFindings.id, id)).get()
