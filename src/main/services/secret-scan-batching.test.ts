@@ -220,6 +220,26 @@ describe('redacting custom patterns', () => {
     expect(text).not.toMatch(/12345|AKIA/)
   })
 
+  it('skips only the custom pattern that breaks a multi-line JSON file', async () => {
+    const file = join(dir, 'chat.json')
+    await writeFile(file, JSON.stringify({ a: 'acme-1', b: 'zz-1', c: 'acme-2' }, null, 2))
+    const patterns = ['acme-[0-9]+', 'zz-.*'].map((source, i) => ({
+      id: `p${i}`,
+      label: 'P',
+      source,
+      flags: '',
+      severity: 'high',
+      redactLabel: 'P',
+      enabled: true
+    }))
+    vi.mocked(secretScanService.getCustomPatterns).mockReturnValue(
+      patterns as ReturnType<typeof secretScanService.getCustomPatterns>
+    )
+    await secretScanService.scanFile(file, state)
+    expect(await secretScanService.redactFindings()).toBe(2)
+    expect(JSON.parse(await readFile(file, 'utf-8'))).toEqual({ a: '[P]', b: 'zz-1', c: '[P]' })
+  })
+
   it('does not hang on a pattern that can match nothing', async () => {
     const file = join(dir, 'a.jsonl')
     await writeFile(file, 'b zzz b')
@@ -245,7 +265,7 @@ it('redacts every finding clicked while a scan is running', async () => {
   const scan = secretScanService.scanFile(file, state)
   await Promise.all([scan, ...ids.map((id) => secretScanService.redactFinding(id))])
   expect(await readFile(file, 'utf-8')).not.toContain(KEY)
-  await expect(secretScanService.redactFinding(9999)).rejects.toThrow('refresh')
+  await expect(secretScanService.redactFinding(9999)).rejects.toThrow('has changed')
 })
 
 it('keeps ignored findings ignored after a rescan', async () => {
@@ -288,4 +308,71 @@ it('marks a redacted file as scanned only if nothing was added since its scan', 
   await secretScanService.redactFindings()
   expect(await readFile(file, 'utf-8')).toContain(KEY)
   expect(storedSize()).not.toBe((await stat(file)).size)
+})
+
+const GITHUB = `ghp_${'a1B2'.repeat(9)}`
+
+it.each(['a.jsonl', 'chat.json'])('keeps %s valid when two patterns overlap', async (name) => {
+  const file = join(dir, name)
+  const text = { text: `export GITHUB_TOKEN=${GITHUB}`, next: 1 }
+  await writeFile(file, JSON.stringify(text, null, name === 'chat.json' ? 2 : 0))
+  await secretScanService.scanFile(file, state)
+  const types = new Set(
+    db
+      .select()
+      .from(secretFindings)
+      .all()
+      .map((row) => row.secretType)
+  )
+  expect(types.size).toBeGreaterThan(1)
+  await secretScanService.redactFindings()
+  const after = await readFile(file, 'utf-8')
+  expect(after).not.toContain(GITHUB)
+  expect(JSON.parse(after).next).toBe(1)
+  expect(
+    db
+      .select()
+      .from(secretFindings)
+      .all()
+      .every((row) => row.status === 'redacted')
+  ).toBe(true)
+})
+
+it('settles every finding of a secret when one of them is redacted', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, JSON.stringify({ text: `export GITHUB_TOKEN=${GITHUB}` }))
+  await scanWithRealState(file)
+  const specific = db
+    .select()
+    .from(secretFindings)
+    .all()
+    .find((row) => /github/.test(row.secretType))!
+  await secretScanService.redactFinding(specific.id)
+  expect(
+    db
+      .select()
+      .from(secretFindings)
+      .all()
+      .filter((row) => row.status === 'found')
+  ).toEqual([])
+})
+
+it('does not carry an ignore over to another secret in a rewritten file', async () => {
+  const file = join(dir, 'chat.json')
+  await writeFile(file, JSON.stringify({ a: KEY }, null, 2))
+  await secretScanService.scanFile(file, state)
+  secretScanService.ignoreFinding(db.select().from(secretFindings).get()!.id)
+  await writeFile(file, JSON.stringify({ a: 'AKIAABCDEFGHIJKLMNOP' }, null, 2))
+  expect(await secretScanService.scanFile(file, state)).toBe(1)
+})
+
+it('says so when a scan moved the finding the user clicked', async () => {
+  const file = join(dir, 'chat.json')
+  await writeFile(file, `${KEY}\nb`)
+  await secretScanService.scanFile(file, state)
+  const { id } = db.select().from(secretFindings).get()!
+  await writeFile(file, `b\n${KEY}`)
+  const scan = secretScanService.scanFile(file, state)
+  await expect(secretScanService.redactFinding(id)).rejects.toThrow('has changed')
+  await scan
 })

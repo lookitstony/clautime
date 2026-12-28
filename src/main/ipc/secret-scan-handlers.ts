@@ -83,7 +83,10 @@ export function registerSecretScanHandlers(): void {
         return ipcSuccess(undefined)
       } catch (error) {
         log.error('IPC secretScan:redactFinding failed:', error)
-        return ipcError('SECRET_SCAN_REDACT_ERROR', String(error))
+        return ipcError(
+          'SECRET_SCAN_REDACT_ERROR',
+          error instanceof Error ? error.message : String(error)
+        )
       }
     }
   )

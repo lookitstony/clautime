@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { readFile, writeFile, stat, readdir, rename, lstat, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, stat, readdir, rename, rm, lstat, mkdir } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { eq, desc, sql, and } from 'drizzle-orm'
@@ -643,20 +643,18 @@ function replaceMatches(line: string, matches: Match[]): string {
   return out + line.slice(end)
 }
 
-/**
- * Replace the findings' secrets on their own lines (F03) and return the findings whose secrets are
- * gone. A custom pattern must also leave valid JSON valid: tracked time is read from these files.
- */
-function redactContent(
+type PatternFinder = (id: string) => PatternDef | undefined
+const isCustomType = (type: string): boolean => type.startsWith('custom:')
+
+/** Replace the findings' secrets on their own lines (F03); lists the "line:type" pairs replaced. */
+function replaceFindings(
   content: string,
   findings: FindingRow[],
-  findPattern: (id: string) => PatternDef | undefined
-): { content: string; redacted: FindingRow[] } {
-  const isCustom = (finding: FindingRow): boolean => finding.secretType.startsWith('custom:')
+  findPattern: PatternFinder
+): { content: string; done: Set<string> } {
   const lines = content.split('\n')
   const typesByLine = new Map<number, Set<string>>()
-  // Built-in patterns first, so custom ones are judged on what they add.
-  for (const finding of [...findings].sort((a, b) => Number(isCustom(a)) - Number(isCustom(b)))) {
+  for (const finding of findings) {
     const types = typesByLine.get(finding.lineNumber) ?? new Set()
     typesByLine.set(finding.lineNumber, types.add(finding.secretType))
   }
@@ -665,36 +663,71 @@ function redactContent(
   for (const [lineNumber, types] of typesByLine) {
     const line = lines[lineNumber - 1]
     if (line === undefined) continue
-    let accepted: Match[] = []
-    for (const type of types) {
+    const found = [...types].flatMap((type) => {
       const pattern = findPattern(type)
       const matches = pattern ? matchesOn(line, pattern) : []
-      if (!matches.length) continue
-      const next = [...accepted, ...matches]
-      if (
-        type.startsWith('custom:') &&
-        isJson(replaceMatches(line, accepted)) &&
-        !isJson(replaceMatches(line, next))
-      ) {
-        continue
-      }
-      accepted = next
+      return pattern && matches.length ? [{ type, pattern, matches }] : []
+    })
+    const builtIn = found.filter(({ type }) => !isCustomType(type))
+
+    // Custom patterns go first, on the original text, together with any built-in match they touch;
+    // replacing one before the other could leave part of a secret behind.
+    let ranges: Match[] = []
+    for (const { type, matches } of found) {
+      if (!isCustomType(type)) continue
+      const touching = builtIn
+        .flatMap((other) => other.matches)
+        .filter((other) => matches.some((m) => m.start < other.end && other.start < m.end))
+      const next = [...ranges, ...matches, ...touching]
+      if (isJson(line) && !isJson(replaceMatches(line, next))) continue
+      ranges = next
       done.add(`${lineNumber}:${type}`)
     }
-    if (accepted.length) lines[lineNumber - 1] = replaceMatches(line, accepted)
-  }
 
-  const redacted = findings.filter((f) => done.has(`${f.lineNumber}:${f.secretType}`))
-  const result = lines.join('\n')
-  // Lines of a multi-line JSON file aren't JSON on their own, so check the file once as a whole.
-  if (redacted.some(isCustom) && isJson(content) && !isJson(result)) {
-    return redactContent(
-      content,
-      findings.filter((f) => !isCustom(f)),
-      findPattern
-    )
+    // Built-in patterns run one after another: some also match a closing quote, which stays only
+    // because a more specific pattern has replaced the secret before them.
+    let redacted = replaceMatches(line, ranges)
+    for (const { type, pattern } of builtIn) {
+      redacted = redacted.replace(makeGlobalRegex(pattern), `[${pattern.redactLabel}]`)
+      done.add(`${lineNumber}:${type}`)
+    }
+    lines[lineNumber - 1] = redacted
   }
-  return { content: result, redacted }
+  return { content: lines.join('\n'), done }
+}
+
+/**
+ * Redact the findings and return those whose secrets are gone. Custom patterns must leave valid
+ * JSON valid: tracked time is read from these files.
+ */
+function redactContent(
+  content: string,
+  findings: FindingRow[],
+  findPattern: PatternFinder
+): { content: string; redacted: FindingRow[] } {
+  const apply = (rows: FindingRow[]): { content: string; redacted: FindingRow[] } => {
+    const result = replaceFindings(content, rows, findPattern)
+    return {
+      content: result.content,
+      redacted: rows.filter((f) => result.done.has(`${f.lineNumber}:${f.secretType}`))
+    }
+  }
+  const all = apply(findings)
+  const customTypes = new Set(findings.map((f) => f.secretType).filter(isCustomType))
+  // Lines of a multi-line JSON file aren't JSON on their own, so check the file as a whole.
+  if (!customTypes.size || !isJson(content) || isJson(all.content)) return all
+
+  // Leave out only the custom patterns that break it.
+  const safe = new Set(
+    [...customTypes].filter((type) =>
+      isJson(apply(findings.filter((f) => f.secretType === type)).content)
+    )
+  )
+  const builtInOnly = findings.filter((f) => !isCustomType(f.secretType))
+  const partial = apply(
+    findings.filter((f) => !isCustomType(f.secretType) || safe.has(f.secretType))
+  )
+  return isJson(partial.content) ? partial : apply(builtInOnly)
 }
 
 /** Safe preview — length hint only, no actual secret content */
@@ -1082,21 +1115,41 @@ export const secretScanService = {
     }
 
     db.transaction((tx) => {
-      // A rescan must not bring back what the user chose to ignore.
-      const ignored = tx
-        .select()
-        .from(secretFindings)
-        .where(and(eq(secretFindings.sourceFile, filePath), eq(secretFindings.status, 'ignored')))
-        .all()
-      for (const old of ignored) {
-        const same = findings.find(
-          (f) =>
-            f.status === 'found' &&
-            f.lineNumber === old.lineNumber &&
-            f.secretType === old.secretType &&
-            f.redactedPreview === old.redactedPreview
+      // A rescan must not bring back what the user chose to ignore. Only JSONL lines keep their
+      // place: other files are rewritten, and a new secret could land where an old one was.
+      if (filePath.endsWith('.jsonl')) {
+        const key = (f: { lineNumber: number; secretType: string }): string =>
+          `${f.lineNumber}:${f.secretType}`
+        const inFile = eq(secretFindings.sourceFile, filePath)
+        const ignoredKeys = new Set(
+          tx
+            .select()
+            .from(secretFindings)
+            .where(and(inFile, eq(secretFindings.status, 'ignored')))
+            .all()
+            .map(key)
         )
-        if (same) same.status = 'ignored'
+        if (ignoredKeys.size) {
+          const old = tx
+            .select()
+            .from(secretFindings)
+            .where(inFile)
+            .orderBy(secretFindings.id)
+            .all()
+          for (const ignoredKey of ignoredKeys) {
+            const before = old.filter((f) => key(f) === ignoredKey)
+            const now = findings.filter((f) => key(f) === ignoredKey)
+            if (
+              before.length !== now.length ||
+              before.some((f, i) => f.redactedPreview !== now[i].redactedPreview)
+            ) {
+              continue
+            }
+            before.forEach((f, i) => {
+              if (f.status === 'ignored') now[i].status = 'ignored'
+            })
+          }
+        }
       }
       // F01/F09: Replace stale findings for this file
       tx.delete(secretFindings).where(eq(secretFindings.sourceFile, filePath)).run()
@@ -1168,25 +1221,53 @@ export const secretScanService = {
     const db = getDb()
     const before = await stat(filePath)
     const content = await readFile(filePath, 'utf-8')
-    const result = redactContent(content, findings, this._patternFinder())
+    const findPattern = this._patternFinder()
+    const result = redactContent(content, findings, findPattern)
     if (result.redacted.length === 0) return 0
+
+    // The same secret is often found by several patterns; replacing it settles those rows too.
+    const ids = new Set(findings.map((f) => f.id))
+    const changedLines = new Set(result.redacted.map((f) => f.lineNumber))
+    const others = db
+      .select()
+      .from(secretFindings)
+      .where(and(eq(secretFindings.sourceFile, filePath), eq(secretFindings.status, 'found')))
+      .all()
+      .filter((f) => !ids.has(f.id) && changedLines.has(f.lineNumber))
+    const oldLines = others.length ? content.split('\n') : []
+    const newLines = others.length ? result.content.split('\n') : []
+    const matches = (f: FindingRow, lines: string[]): boolean => {
+      const pattern = findPattern(f.secretType)
+      return !!pattern && matchesOn(lines[f.lineNumber - 1] ?? '', pattern).length > 0
+    }
+    const settled = others.filter((f) => matches(f, oldLines) && !matches(f, newLines))
+    // A custom match can lose only part of its secret, so let a new scan decide about those.
+    const settledBuiltIn = settled.filter((f) => !isCustomType(f.secretType))
+    const complete =
+      result.redacted.length === findings.length && settledBuiltIn.length === settled.length
 
     // Atomic write
     const tmpPath = `${filePath}.tmp`
-    await writeFile(tmpPath, result.content, 'utf-8')
-    await rename(tmpPath, filePath)
+    try {
+      await writeFile(tmpPath, result.content, 'utf-8')
+      await rename(tmpPath, filePath)
+    } catch (err) {
+      // Never leave a copy that no scan looks at.
+      await rm(tmpPath, { force: true }).catch(() => {})
+      throw err
+    }
 
     const now = new Date().toISOString()
     const after = await stat(filePath)
     db.transaction((tx) => {
-      for (const finding of result.redacted) {
+      for (const finding of [...result.redacted, ...settledBuiltIn]) {
         tx.update(secretFindings)
           .set({ status: 'redacted', redactedAt: now })
           .where(eq(secretFindings.id, finding.id))
           .run()
       }
       // Leftovers, or text added since the last scan, need the file scanned again.
-      if (result.redacted.length < findings.length) return
+      if (!complete) return
       tx.update(secretScanState)
         .set({
           lastModifiedAt: after.mtime.toISOString(),
@@ -1318,7 +1399,8 @@ export const secretScanService = {
     const db = getDb()
     // Read it before waiting: a scan ahead in line gives the same secret a new id.
     const finding = db.select().from(secretFindings).where(eq(secretFindings.id, id)).get()
-    if (!finding) throw new Error('This finding has changed; refresh the list and try again')
+    const changed = 'This finding has changed. Check the list and try again.'
+    if (!finding) throw new Error(changed)
     if (finding.status !== 'found') return
 
     try {
@@ -1335,7 +1417,22 @@ export const secretScanService = {
             )
           )
           .all()
-        if (!sameLine.length) return
+        if (!sameLine.length) {
+          // Already redacted by an earlier request, unless a scan found it somewhere else.
+          const elsewhere = db
+            .select({ id: secretFindings.id })
+            .from(secretFindings)
+            .where(
+              and(
+                eq(secretFindings.sourceFile, finding.sourceFile),
+                eq(secretFindings.secretType, finding.secretType),
+                eq(secretFindings.status, 'found')
+              )
+            )
+            .get()
+          if (elsewhere) throw new Error(changed)
+          return
+        }
         if (!(await this._redactInFile(finding.sourceFile, sameLine))) {
           throw new Error('This secret could not be redacted and may still be in the file')
         }
