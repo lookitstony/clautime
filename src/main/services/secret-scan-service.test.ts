@@ -58,8 +58,9 @@ const mockRun = vi.fn()
 const mockGet = vi.fn()
 const mockAll = vi.fn()
 
-vi.mock('../db', () => ({
-  getDb: () => ({
+vi.mock('../db', () => {
+  const db = {
+    transaction: (run: (tx: unknown) => unknown) => run(db),
     select: () => ({
       from: () => ({
         where: () => ({
@@ -80,7 +81,7 @@ vi.mock('../db', () => ({
     }),
     insert: () => ({
       values: (vals: unknown) => {
-        mockInsertValues.push(vals)
+        mockInsertValues.push(...[vals].flat())
         return {
           run: mockRun,
           onConflictDoUpdate: () => ({
@@ -104,8 +105,9 @@ vi.mock('../db', () => ({
         run: mockRun
       })
     })
-  })
-}))
+  }
+  return { getDb: () => db }
+})
 
 vi.mock('../db/schema/secret-findings', () => ({
   secretFindings: {

@@ -77,6 +77,7 @@ import { parseSessionFiles } from './parse-orchestrator'
 import { enabledProviders, providerForFile } from '../providers'
 import { isExcludedProjectPath } from '../../shared/paths'
 import type {
+  SessionDirectory,
   SessionFilters,
   ScanResult,
   SessionScanError,
@@ -420,6 +421,16 @@ function detectConfiguredSessions(
   return workspace
     ? detectSessionsWithPolicy(recordings, workspace.policy)
     : detectSessionsFromMultiple(recordings, timeout)
+}
+
+/** Sessions shown anywhere: active, and not in an inactive (excluded) project. */
+function visibleSessionConditions(): SQL[] {
+  const conditions: SQL[] = [activeSessionCondition]
+  const excludedIds = clientProjectService.getExcludedProjectIds()
+  if (excludedIds.length > 0) {
+    conditions.push(or(isNull(sessions.projectId), notInArray(sessions.projectId, excludedIds))!)
+  }
+  return conditions
 }
 
 export const sessionService = {
@@ -901,13 +912,7 @@ export const sessionService = {
    */
   getAllSessions(filters?: SessionFilters) {
     const db = getDb()
-    const conditions: SQL[] = [activeSessionCondition]
-
-    // Exclude sessions belonging to inactive (excluded) projects
-    const excludedIds = clientProjectService.getExcludedProjectIds()
-    if (excludedIds.length > 0) {
-      conditions.push(or(isNull(sessions.projectId), notInArray(sessions.projectId, excludedIds))!)
-    }
+    const conditions = visibleSessionConditions()
 
     if (filters?.projectPath) {
       conditions.push(eq(sessions.projectPath, filters.projectPath))
@@ -941,6 +946,21 @@ export const sessionService = {
     return filters?.sourceMachine
       ? filterSessionsBySourceMachine(db, rows, filters.sourceMachine)
       : rows
+  },
+
+  /** Folders with visible sessions, oldest first, without loading the sessions themselves. */
+  getSessionDirectories(): SessionDirectory[] {
+    return getDb()
+      .select({
+        projectPath: sessions.projectPath,
+        projectId: sessions.projectId,
+        sessionCount: sql<number>`count(*)`
+      })
+      .from(sessions)
+      .where(and(...visibleSessionConditions()))
+      .groupBy(sessions.projectPath, sessions.projectId)
+      .orderBy(sql`min(${sessions.startedAt})`)
+      .all()
   },
 
   /**

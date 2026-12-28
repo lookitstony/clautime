@@ -96,6 +96,7 @@ const api = {
       filters?: import('../shared/types/session').SessionFilters
     ): Promise<IpcResult<import('../shared/types/session').Session[]>> =>
       ipcRenderer.invoke('session:getAll', filters),
+    getDirectories: () => ipcRenderer.invoke('session:getDirectories'),
     getById: (id: number): Promise<IpcResult<import('../shared/types/session').Session | null>> =>
       ipcRenderer.invoke('session:getById', id),
     getPromptTimings: (

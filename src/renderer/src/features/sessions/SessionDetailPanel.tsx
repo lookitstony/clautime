@@ -17,6 +17,7 @@ import {
   useUpdateSession,
   useDeleteSession,
   fetchSessionForEdit,
+  useSessionSourceMachines,
   isStaleEditError
 } from './use-sessions'
 import { SplitSessionForm } from './SplitSessionForm'
@@ -179,6 +180,7 @@ export function SessionDetailPanel({
   const updateSession = useUpdateSession()
   const deleteSession = useDeleteSession()
   const queryClient = useQueryClient()
+  const sourceMachines = useSessionSourceMachines(session)
 
   useEffect(() => {
     panelRef.current?.focus()
@@ -483,10 +485,10 @@ export function SessionDetailPanel({
         )}
         <StatCard label="Source" value={isAuto ? 'Auto-detected' : 'Manual'} />
         {isAuto && <StatCard label="Tool" value={providerInfo(session.tool).label} />}
-        {session.sourceMachines && (
+        {sourceMachines && (
           <StatCard
-            label={session.sourceMachines.length > 1 ? 'Source Machines' : 'Source Machine'}
-            value={sourceMachineText(session.sourceMachines)}
+            label={sourceMachines.length > 1 ? 'Source Machines' : 'Source Machine'}
+            value={sourceMachineText(sourceMachines)}
           />
         )}
       </div>

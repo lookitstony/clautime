@@ -3,7 +3,7 @@ import { renderHook } from '@testing-library/react'
 import { useUnassignedDirectories } from './use-unassigned-directories'
 
 vi.mock('../sessions/use-sessions', () => ({
-  useSessions: vi.fn()
+  useSessionDirectories: vi.fn()
 }))
 
 vi.mock('./use-projects', () => ({
@@ -14,16 +14,16 @@ vi.mock('./use-clients', () => ({
   useClients: vi.fn()
 }))
 
-import { useSessions } from '../sessions/use-sessions'
+import { useSessionDirectories } from '../sessions/use-sessions'
 import { useProjects } from './use-projects'
 import { useClients } from './use-clients'
 
-const mockUseSessions = vi.mocked(useSessions)
+const mockUseDirectories = vi.mocked(useSessionDirectories)
 const mockUseProjects = vi.mocked(useProjects)
 const mockUseClients = vi.mocked(useClients)
 
 function mockQuery<T>(data: T | undefined) {
-  return { data, isLoading: false, error: null } as ReturnType<typeof useSessions>
+  return { data, isLoading: false, error: null } as ReturnType<typeof useSessionDirectories>
 }
 
 beforeEach(() => {
@@ -33,11 +33,11 @@ beforeEach(() => {
 
 describe('useUnassignedDirectories', () => {
   it('keeps already assigned history out of unassigned folders after a move or disconnect', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:/old', projectId: 1 },
-        { projectPath: 'D:/other', projectId: 2 },
-        { projectPath: 'C:/old', projectId: null }
+        { projectPath: 'C:/old', projectId: 1, sessionCount: 1 },
+        { projectPath: 'D:/other', projectId: 2, sessionCount: 1 },
+        { projectPath: 'C:/old', projectId: null, sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(
@@ -51,24 +51,24 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('returns empty array when no sessions', () => {
-    mockUseSessions.mockReturnValue(mockQuery([]) as any)
+    mockUseDirectories.mockReturnValue(mockQuery([]) as any)
     mockUseProjects.mockReturnValue(mockQuery([]) as any)
     const { result } = renderHook(() => useUnassignedDirectories())
     expect(result.current).toEqual([])
   })
 
   it('returns empty array when sessions is undefined', () => {
-    mockUseSessions.mockReturnValue(mockQuery(undefined) as any)
+    mockUseDirectories.mockReturnValue(mockQuery(undefined) as any)
     mockUseProjects.mockReturnValue(mockQuery([]) as any)
     const { result } = renderHook(() => useUnassignedDirectories())
     expect(result.current).toEqual([])
   })
 
   it('returns directories from sessions not matched by any project', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:\\apps\\ClauTime' },
-        { projectPath: 'C:\\apps\\OtherApp' }
+        { projectPath: 'C:\\apps\\ClauTime', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\OtherApp', sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(mockQuery([]) as any)
@@ -79,10 +79,10 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('excludes directories already assigned to a project', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:\\apps\\ClauTime' },
-        { projectPath: 'C:\\apps\\OtherApp' }
+        { projectPath: 'C:\\apps\\ClauTime', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\OtherApp', sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(
@@ -94,10 +94,10 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('deduplicates by normalized path (case-insensitive)', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:\\Apps\\ClauTime' },
-        { projectPath: 'c:\\apps\\clautime' }
+        { projectPath: 'C:\\Apps\\ClauTime', sessionCount: 1 },
+        { projectPath: 'c:\\apps\\clautime', sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(mockQuery([]) as any)
@@ -107,12 +107,12 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('counts sessions per directory', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:\\apps\\A' },
-        { projectPath: 'C:\\apps\\A' },
-        { projectPath: 'C:\\apps\\A' },
-        { projectPath: 'C:\\apps\\B' }
+        { projectPath: 'C:\\apps\\A', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\A', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\A', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\B', sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(mockQuery([]) as any)
@@ -123,12 +123,12 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('sorts by session count descending', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:\\apps\\Few' },
-        { projectPath: 'C:\\apps\\Many' },
-        { projectPath: 'C:\\apps\\Many' },
-        { projectPath: 'C:\\apps\\Many' }
+        { projectPath: 'C:\\apps\\Few', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\Many', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\Many', sessionCount: 1 },
+        { projectPath: 'C:\\apps\\Many', sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(mockQuery([]) as any)
@@ -138,10 +138,10 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('treats a renamed built-in Unassigned client by role, not by name', () => {
-    mockUseSessions.mockReturnValue(
+    mockUseDirectories.mockReturnValue(
       mockQuery([
-        { projectPath: 'C:/inbox', projectId: 1 },
-        { projectPath: 'C:/real', projectId: 2 }
+        { projectPath: 'C:/inbox', projectId: 1, sessionCount: 1 },
+        { projectPath: 'C:/real', projectId: 2, sessionCount: 1 }
       ]) as any
     )
     mockUseProjects.mockReturnValue(
@@ -162,7 +162,9 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('falls back to the name only for older client payloads without a role', () => {
-    mockUseSessions.mockReturnValue(mockQuery([{ projectPath: 'C:/inbox', projectId: 1 }]) as any)
+    mockUseDirectories.mockReturnValue(
+      mockQuery([{ projectPath: 'C:/inbox', projectId: 1, sessionCount: 1 }]) as any
+    )
     mockUseProjects.mockReturnValue(
       mockQuery([{ id: 1, clientId: 7, directoryPath: 'C:/inbox' }]) as any
     )
@@ -172,7 +174,9 @@ describe('useUnassignedDirectories', () => {
   })
 
   it('matches projects case-insensitively with backslash normalization', () => {
-    mockUseSessions.mockReturnValue(mockQuery([{ projectPath: 'C:/Apps/ClauTime' }]) as any)
+    mockUseDirectories.mockReturnValue(
+      mockQuery([{ projectPath: 'C:/Apps/ClauTime', sessionCount: 1 }]) as any
+    )
     mockUseProjects.mockReturnValue(
       mockQuery([{ directoryPath: 'c:\\apps\\clautime', clientId: 1 }]) as any
     )

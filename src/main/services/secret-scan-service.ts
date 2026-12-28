@@ -590,7 +590,13 @@ const PATTERN_DEFS: PatternDef[] = [
   }
 ]
 
-/** Create a fresh global regex from a pattern def — safe for single-use iteration (F02) */
+/** Longest stretch of matching before windows and IPC get a turn; transcripts can be 300 MB. */
+const MAX_BLOCK_MS = 30
+
+/** Rows per INSERT; keeps a statement well under SQLite's bound-parameter limit. */
+const INSERT_BATCH = 500
+
+/** Create a global regex from a pattern def. Reset lastIndex before reusing it on new text. */
 function makeGlobalRegex(p: PatternDef): RegExp {
   return new RegExp(p.source, p.flags + 'g')
 }
@@ -877,31 +883,9 @@ export const secretScanService = {
       }
 
       try {
-        // F01/F09: Delete stale findings for this file before re-scanning
-        db.delete(secretFindings).where(eq(secretFindings.sourceFile, file.path)).run()
-
-        const findings = await this.scanFile(file.path)
+        const findings = await this.scanFile(file.path, file)
         result.filesScanned++
         result.newFindings += findings
-
-        db.insert(secretScanState)
-          .values({
-            filePath: file.path,
-            lastModifiedAt: file.mtime.toISOString(),
-            lastScannedAt: new Date().toISOString(),
-            lastFileSize: file.size,
-            findingCount: findings
-          })
-          .onConflictDoUpdate({
-            target: secretScanState.filePath,
-            set: {
-              lastModifiedAt: file.mtime.toISOString(),
-              lastScannedAt: new Date().toISOString(),
-              lastFileSize: file.size,
-              findingCount: findings
-            }
-          })
-          .run()
       } catch (err) {
         log.error(`secret-scan: Error scanning file ${file.path}:`, err)
         result.errors++
@@ -938,12 +922,16 @@ export const secretScanService = {
     return result
   },
 
-  /** Scan a single file for secrets — works independently of _isScanning (F07) */
-  async scanFile(filePath: string): Promise<number> {
+  /**
+   * Scan a single file for secrets — works independently of _isScanning (F07). Replaces the file's
+   * findings, and records its scan state when given, in one transaction.
+   */
+  async scanFile(filePath: string, state?: { mtime: Date; size: number }): Promise<number> {
     const content = await readFile(filePath, 'utf-8')
     const lines = content.split('\n')
     const db = getDb()
-    let findingCount = 0
+    const scannedAt = new Date().toISOString()
+    const findings: Array<typeof secretFindings.$inferInsert> = []
 
     // Merge built-in + enabled custom patterns
     const customPatterns = this.getCustomPatterns()
@@ -958,41 +946,62 @@ export const secretScanService = {
           redactLabel: p.redactLabel
         })
       )
-    const allPatterns = [...PATTERN_DEFS, ...customPatterns]
+    const allPatterns = [...PATTERN_DEFS, ...customPatterns].map((patternDef) => ({
+      patternDef,
+      regex: makeGlobalRegex(patternDef)
+    }))
 
+    let lastYield = performance.now()
     for (let i = 0; i < lines.length; i++) {
+      if (performance.now() - lastYield > MAX_BLOCK_MS) {
+        await new Promise((resolve) => setImmediate(resolve))
+        lastYield = performance.now()
+      }
       const line = lines[i]
       if (!line.trim()) continue
 
-      for (const patternDef of allPatterns) {
-        // F02: Create fresh regex per pattern per line — no shared mutable state
-        const regex = makeGlobalRegex(patternDef)
+      for (const { patternDef, regex } of allPatterns) {
+        regex.lastIndex = 0
         let match: RegExpExecArray | null
 
         while ((match = regex.exec(line)) !== null) {
-          const secret = match[0]
-          const preview = redactedPreview(secret)
-          const context = extractContext()
-
-          db.insert(secretFindings)
-            .values({
-              sourceFile: filePath,
-              lineNumber: i + 1,
-              secretType: patternDef.id,
-              redactedPreview: preview,
-              severity: patternDef.severity,
-              context,
-              scannedAt: new Date().toISOString(),
-              status: 'found'
-            })
-            .run()
-
-          findingCount++
+          findings.push({
+            sourceFile: filePath,
+            lineNumber: i + 1,
+            secretType: patternDef.id,
+            redactedPreview: redactedPreview(match[0]),
+            severity: patternDef.severity,
+            context: extractContext(),
+            scannedAt,
+            status: 'found'
+          })
         }
       }
     }
 
-    return findingCount
+    db.transaction((tx) => {
+      // F01/F09: Replace stale findings for this file
+      tx.delete(secretFindings).where(eq(secretFindings.sourceFile, filePath)).run()
+      for (let i = 0; i < findings.length; i += INSERT_BATCH) {
+        tx.insert(secretFindings)
+          .values(findings.slice(i, i + INSERT_BATCH))
+          .run()
+      }
+      if (state) {
+        const scanned = {
+          lastModifiedAt: state.mtime.toISOString(),
+          lastScannedAt: scannedAt,
+          lastFileSize: state.size,
+          findingCount: findings.length
+        }
+        tx.insert(secretScanState)
+          .values({ filePath, ...scanned })
+          .onConflictDoUpdate({ target: secretScanState.filePath, set: scanned })
+          .run()
+      }
+    })
+
+    return findings.length
   },
 
   /** Redact all unredacted findings in-place using atomic file operations (F03: line-targeted) */
@@ -1058,25 +1067,25 @@ export const secretScanService = {
           await writeFile(tmpPath, lines.join('\n'), 'utf-8')
           await rename(tmpPath, filePath)
 
-          // Update all findings for this file
+          // Update all findings for this file and its scan state with the new file stats
           const now = new Date().toISOString()
-          for (const finding of findings) {
-            db.update(secretFindings)
-              .set({ status: 'redacted', redactedAt: now })
-              .where(eq(secretFindings.id, finding.id))
-              .run()
-          }
-
-          // Update scan state with new file stats
           const newStat = await stat(filePath)
-          db.update(secretScanState)
-            .set({
-              lastModifiedAt: newStat.mtime.toISOString(),
-              lastFileSize: newStat.size,
-              lastScannedAt: now
-            })
-            .where(eq(secretScanState.filePath, filePath))
-            .run()
+          db.transaction((tx) => {
+            for (const finding of findings) {
+              tx.update(secretFindings)
+                .set({ status: 'redacted', redactedAt: now })
+                .where(eq(secretFindings.id, finding.id))
+                .run()
+            }
+            tx.update(secretScanState)
+              .set({
+                lastModifiedAt: newStat.mtime.toISOString(),
+                lastFileSize: newStat.size,
+                lastScannedAt: now
+              })
+              .where(eq(secretScanState.filePath, filePath))
+              .run()
+          })
 
           totalRedacted += findings.length
         } catch (err) {

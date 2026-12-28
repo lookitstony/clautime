@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { useSessions } from '../sessions/use-sessions'
+import { useSessionDirectories } from '../sessions/use-sessions'
 import { useProjects } from './use-projects'
 import { useClients } from './use-clients'
 import { getProjectName } from '@/lib/format'
@@ -15,12 +15,12 @@ function normalizePath(p: string): string {
 }
 
 export function useUnassignedDirectories(): UnassignedDirectory[] {
-  const { data: sessions } = useSessions()
+  const { data: directories } = useSessionDirectories()
   const { data: allProjects } = useProjects()
   const { data: allClients } = useClients()
 
   return useMemo(() => {
-    if (!sessions || sessions.length === 0) return []
+    if (!directories || directories.length === 0) return []
 
     // Find the built-in Unassigned client so we treat its projects as reassignable. The role
     // survives a rename; the name fallback only serves older payloads without the role.
@@ -41,15 +41,15 @@ export function useUnassignedDirectories(): UnassignedDirectory[] {
       (allProjects ?? []).filter((p) => p.clientId !== unassignedClientId).map((p) => p.id)
     )
     const dirMap = new Map<string, { path: string; count: number }>()
-    for (const s of sessions) {
+    for (const s of directories) {
       if (s.projectId != null && assignedProjectIds.has(s.projectId)) continue
       const norm = normalizePath(s.projectPath)
       if (assignedPaths.has(norm)) continue
       const existing = dirMap.get(norm)
       if (existing) {
-        existing.count++
+        existing.count += s.sessionCount
       } else {
-        dirMap.set(norm, { path: s.projectPath, count: 1 })
+        dirMap.set(norm, { path: s.projectPath, count: s.sessionCount })
       }
     }
 
@@ -60,5 +60,5 @@ export function useUnassignedDirectories(): UnassignedDirectory[] {
         sessionCount: d.count
       }))
       .sort((a, b) => b.sessionCount - a.sessionCount)
-  }, [sessions, allProjects, allClients])
+  }, [directories, allProjects, allClients])
 }

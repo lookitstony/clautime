@@ -977,6 +977,24 @@ describe('sessionService', () => {
     })
   })
 
+  describe('getSessionDirectories', () => {
+    it('counts the sessions getAllSessions returns, per folder and project', () => {
+      const add = (projectPath: string, startedAt: string): void => {
+        testDb
+          .insert(sessions)
+          .values({ projectPath, startedAt, endedAt: startedAt, durationMinutes: 1 })
+          .run()
+      }
+      add('/projects/late', '2026-03-05T09:00:00.000Z')
+      add('/projects/early', '2026-03-01T09:00:00.000Z')
+      add('/projects/late', '2026-03-06T09:00:00.000Z')
+      expect(sessionService.getSessionDirectories()).toEqual([
+        { projectPath: '/projects/early', projectId: null, sessionCount: 1 },
+        { projectPath: '/projects/late', projectId: null, sessionCount: 2 }
+      ])
+    })
+  })
+
   describe('getAllSessions', () => {
     beforeEach(() => {
       // Insert some test sessions

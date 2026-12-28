@@ -8,6 +8,7 @@ import { ipcSuccess, ipcError, type IpcResult } from '../../../shared/types/ipc'
 import type { SourcedText } from '../../../shared/types/text-source'
 import type {
   Session,
+  SessionDirectory,
   SessionFilters,
   PromptTiming,
   ScanResult,
@@ -608,6 +609,17 @@ export const mockApi = {
           (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
         )
       ),
+    getDirectories: () => {
+      const counts = new Map<string, SessionDirectory>()
+      for (const s of filterSessions()) {
+        const key = `${s.projectPath}|${s.projectId}`
+        const entry = counts.get(key)
+        if (entry) entry.sessionCount++
+        else
+          counts.set(key, { projectPath: s.projectPath, projectId: s.projectId, sessionCount: 1 })
+      }
+      return ok([...counts.values()])
+    },
     getById: (id: number) => ok<Session | null>(sessions.find((s) => s.id === id) ?? null),
     getPromptTimings: (sessionId: number) => {
       const s = sessions.find((x) => x.id === sessionId)

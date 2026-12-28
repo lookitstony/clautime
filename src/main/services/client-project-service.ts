@@ -1,5 +1,5 @@
 import { journalSessionMutations } from './folder-sync-session-local'
-import { eq, and } from 'drizzle-orm'
+import { eq, and, isNull } from 'drizzle-orm'
 import log from 'electron-log/main.js'
 import { getDb } from '../db'
 import { clients } from '../db/schema/clients'
@@ -775,20 +775,29 @@ export const clientProjectService = {
     const db = getDb()
     const explicitAssignments = explicitAssignmentSessionIds(db)
     const candidates = db
-      .select()
+      .select({ id: sessions.id, projectPath: sessions.projectPath })
       .from(sessions)
-      .where(activeSessionCondition)
+      .where(and(activeSessionCondition, isNull(sessions.projectId)))
       .all()
-      .filter((session) => session.projectId == null && !explicitAssignments.has(session.id))
+      .filter((session) => !explicitAssignments.has(session.id))
+    // Many sessions share a folder, and resolving one walks the file system.
+    const matches = new Map<string, Project | null>()
+    const resolveMatch = (projectPath: string): Project | null => {
+      const known = matches.get(projectPath)
+      if (known !== undefined) return known
+      const canonical = mainProjectPath(projectPath)
+      if (canonical !== normalizePath(projectPath)) this.autoCreateProject(canonical)
+      let match = this.findProjectByDirectory(projectPath)
+      if (!match && this.resolveMarkedFolder(projectPath)) {
+        match = this.findProjectByDirectory(projectPath)
+      }
+      matches.set(projectPath, match)
+      return match
+    }
     let count = 0
     db.transaction((tx) => {
       for (const session of candidates) {
-        const canonical = mainProjectPath(session.projectPath)
-        if (canonical !== normalizePath(session.projectPath)) this.autoCreateProject(canonical)
-        let match = this.findProjectByDirectory(session.projectPath)
-        if (!match && this.resolveMarkedFolder(session.projectPath)) {
-          match = this.findProjectByDirectory(session.projectPath)
-        }
+        const match = resolveMatch(session.projectPath)
         if (!match) continue
         journalSessionMutations(tx, [session.id], () => {
           tx.update(sessions)

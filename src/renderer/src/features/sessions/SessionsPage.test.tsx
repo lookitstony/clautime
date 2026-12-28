@@ -289,7 +289,10 @@ describe('SessionsPage', () => {
       useFilterStore.getState().setSourceMachine(DESK)
       render(<SessionsPage />, { wrapper: createWrapper() })
       await waitFor(() =>
-        expect(window.api.sessions.getAll).toHaveBeenLastCalledWith({ sourceMachine: DESK })
+        expect(window.api.sessions.getAll).toHaveBeenLastCalledWith({
+          sourceMachine: DESK,
+          includeSourceMachines: true
+        })
       )
       expect(await screen.findByLabelText('Filter by source machine')).toBeInTheDocument()
     })

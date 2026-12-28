@@ -45,6 +45,15 @@ export interface SessionFilters {
   projectId?: number
   /** Device UUID; Sessions view only. Invoice generation never takes this filter. */
   sourceMachine?: string
+  /** Also read each session's sourceMachines. Slow over many sessions, so off by default. */
+  includeSourceMachines?: boolean
+}
+
+/** Active sessions per folder and assigned project. */
+export interface SessionDirectory {
+  projectPath: string
+  projectId: number | null
+  sessionCount: number
 }
 
 /** Timing data for a single human prompt → assistant response pair */

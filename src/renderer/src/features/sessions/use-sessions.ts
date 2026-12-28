@@ -3,6 +3,7 @@ import { toast } from 'sonner'
 import { reportScanErrors } from '@/lib/scan-errors'
 import type {
   Session,
+  SessionDirectory,
   SessionFilters,
   ScanResult,
   PromptTiming,
@@ -44,6 +45,28 @@ export function useSessions(filters?: SessionFilters, options?: { enabled?: bool
     queryFn: () => fetchSessions(filters),
     enabled: options?.enabled
   })
+}
+
+/** Session counts per folder, for pickers that don't need the sessions themselves. */
+export function useSessionDirectories() {
+  return useQuery({
+    queryKey: ['sessions', 'directories'],
+    queryFn: async (): Promise<SessionDirectory[]> => {
+      const result = await window.api.sessions.getDirectories()
+      if (!result.success) throw new Error(result.error.message)
+      return result.data
+    }
+  })
+}
+
+/** Computers that recorded one session; read on demand because lists leave it out. */
+export function useSessionSourceMachines(session: Session) {
+  const { data } = useQuery({
+    queryKey: ['sessions', 'sourceMachines', session.id],
+    queryFn: async () => (await fetchSessionForEdit(session.id))?.sourceMachines ?? null,
+    enabled: !session.sourceMachines
+  })
+  return session.sourceMachines ?? data ?? undefined
 }
 
 /** A save refused because the record changed after its editor opened (folder sync). */

@@ -32,6 +32,13 @@ function folderLocation(directoryPath: string): { directoryPath: string; directo
   return { directoryPath: path, directoryKey: windows ? path.toLowerCase() : path }
 }
 
+let mappingRevision = 0
+
+/** Changes whenever a folder may have been linked, so callers know to match sessions again. */
+export function projectFolderMappingRevision(): number {
+  return mappingRevision
+}
+
 /** All operations require an explicit local device; there is no legacy/remote path fallback. */
 export function getProjectFolderMapping<TSchema extends Record<string, unknown>>(
   db: BetterSQLite3Database<TSchema>,
@@ -112,6 +119,7 @@ export function setProjectFolderMapping<TSchema extends Record<string, unknown>>
 ) {
   const device = deviceKey(deviceId)
   const location = folderLocation(directoryPath)
+  mappingRevision++
   return db.transaction((tx) => {
     if (
       !tx.select({ id: projects.id }).from(projects).where(eq(projects.syncId, projectSyncId)).get()

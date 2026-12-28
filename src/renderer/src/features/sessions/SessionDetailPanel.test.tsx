@@ -67,7 +67,8 @@ const baseSession: Session = {
   projectId: 1,
   clientId: 1,
   createdAt: '2026-03-05T09:15:00.000Z',
-  updatedAt: '2026-03-05T11:30:00.000Z'
+  updatedAt: '2026-03-05T11:30:00.000Z',
+  sourceMachines: []
 }
 
 const defaultProps = {
@@ -466,4 +467,14 @@ it('requires reviewing a newly arrived session before opening a split', async ()
   )
   expect(screen.queryByRole('button', { name: /confirm split/i })).not.toBeInTheDocument()
   expect(mockSplit).not.toHaveBeenCalled()
+})
+
+it('looks up the source machine when the list left it out', async () => {
+  const listed: Session = { ...baseSession, sourceMachines: undefined }
+  mockGetById.mockResolvedValueOnce({
+    success: true,
+    data: { ...listed, sourceMachines: [{ deviceId: 'd', label: 'Desk', basis: 'observed' }] }
+  })
+  render(<SessionDetailPanel {...defaultProps} session={listed} />, { wrapper: createWrapper() })
+  expect(await screen.findByText(/Desk/)).toBeInTheDocument()
 })
