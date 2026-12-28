@@ -1,3 +1,4 @@
+import type { TextSource } from './text-source'
 /** Info about a synced Stripe customer */
 export interface StripeCustomerInfo {
   stripeCustomerId: string
@@ -34,6 +35,13 @@ export interface InvoiceLineItem {
 }
 
 /** Request to create a draft invoice */
+/** Dates printed on an invoice moved from the real work dates. The reason stays in ClauTime. */
+export interface InvoiceDateShift {
+  days: number
+  reason: string
+  disclosed: boolean
+}
+
 export interface CreateInvoiceRequest {
   /**
    * UUID generated once per draft attempt and reused for double-clicks and retries.
@@ -52,6 +60,8 @@ export interface CreateInvoiceRequest {
   periodEnd?: string
   /** Restrict payment to ACH only */
   achOnly?: boolean
+  /** Already applied to the line and memo text; logged locally, never sent to Stripe. */
+  dateShift?: InvoiceDateShift
   /** Metadata for each line item (parallel array to lineItems) */
   lineMeta?: Array<{
     lineDate?: string
@@ -121,6 +131,7 @@ export interface GeneratedLineItem {
   lineDate: string
   /** Pre-formatted: "MM/DD/YY ProjectName: Description" */
   description: string
+  descriptionSource?: TextSource
   /** Computed from duration × billable rate */
   amountCents: number
   /** Total session minutes for this day */
@@ -138,6 +149,7 @@ export interface GenerateLineItemsResult {
   lineItems: GeneratedLineItem[]
   /** AI-generated summary memo for the invoice */
   memo: string | null
+  memoSource?: TextSource
 }
 
 /** Local invoice record (from DB, not Stripe) */
@@ -159,6 +171,8 @@ export interface LocalInvoice {
   periodEnd: string | null
   testMode: boolean
   createdAt: string
+  /** Private: set when the printed dates were moved from the real work dates. */
+  dateShift?: (InvoiceDateShift & { createdAt: string }) | null
 }
 
 /** Local invoice with line items */

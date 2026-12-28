@@ -3,6 +3,7 @@ import log from 'electron-log/main.js'
 import { credentialService } from '../services/credential-service'
 import { aiService } from '../services/ai-service'
 import { ipcSuccess, ipcError, type IpcResult } from '../../shared/types/ipc'
+import type { SourcedText } from '../../shared/types/text-source'
 
 export function registerAiHandlers(): void {
   ipcMain.handle('ai:getMethod', async (): Promise<IpcResult<string>> => {
@@ -103,7 +104,7 @@ export function registerAiHandlers(): void {
         includeDailyBreakdown?: boolean
         brief?: boolean
       }
-    ): Promise<IpcResult<string | null>> => {
+    ): Promise<IpcResult<SourcedText | null>> => {
       try {
         const result = await aiService.generateReportSummary(filters, useAi ?? true, summaryOptions)
         return ipcSuccess(result)

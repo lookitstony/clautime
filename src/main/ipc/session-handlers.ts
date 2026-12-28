@@ -2,6 +2,7 @@ import { manualTimeEntries } from '../db/schema/manual-time-entries'
 import { ipcMain } from 'electron'
 import log from 'electron-log/main.js'
 import { sessionService } from '../services/session-service'
+import { getStartupImportStatus } from '../services/session-import-gate'
 import { clientProjectService } from '../services/client-project-service'
 import { withSourceMachines } from '../services/folder-sync-machine-view'
 import { gitService } from '../services/git-service'
@@ -50,6 +51,7 @@ function withSyncVersion(session: Session): Session {
 }
 
 export function registerSessionHandlers(): void {
+  ipcMain.handle('session:getImportStatus', () => ipcSuccess(getStartupImportStatus()))
   ipcMain.handle(
     'session:replaceSavedHistory',
     async (

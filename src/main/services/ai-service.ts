@@ -14,10 +14,18 @@ import {
   DEFAULT_AI_SUMMARY_INSTRUCTIONS,
   DEFAULT_AI_BRIEF_INSTRUCTIONS
 } from '../../shared/constants'
+import { AI_MODEL, askClaude } from './ask-claude'
+import type { SourcedText, TextSource } from '../../shared/types/text-source'
 
 interface SummaryResult {
   summary: string
   tier: 'ai' | 'git' | 'none'
+}
+
+interface SessionGroupSummary {
+  source: TextSource
+  lines: Array<{ ticket: string | null; description: string }>
+  combinedTickets?: string[]
 }
 
 /**
@@ -81,49 +89,15 @@ export const aiService = {
 
     const prompt = buildPrompt(session, project?.name ?? null, commits)
 
-    try {
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01'
-        },
-        body: JSON.stringify({
-          model: 'claude-haiku-4-5-20251001',
-          max_tokens: 200,
-          messages: [{ role: 'user', content: prompt }]
-        })
-      })
-
-      if (!response.ok) {
-        const errorText = await response.text()
-        log.error(`AI API error (${response.status}):`, errorText)
-        return null
-      }
-
-      const data = await response.json()
-      const summary = data.content?.[0]?.type === 'text' ? data.content[0].text : null
-
-      if (summary) {
-        // Cache the summary
-        db.insert(aiSummaries)
-          .values({
-            sessionId,
-            summary,
-            model: 'claude-haiku-4-5-20251001',
-            createdAt: new Date().toISOString()
-          })
-          .run()
-
-        log.info(`Generated and cached AI summary for session ${sessionId}`)
-      }
-
-      return summary
-    } catch (error) {
-      log.error('Failed to generate AI summary:', error)
-      return null
+    const summary = await askClaude(apiKey, prompt, 200, 'session summary')
+    if (summary) {
+      // Cache the summary
+      db.insert(aiSummaries)
+        .values({ sessionId, summary, model: AI_MODEL, createdAt: new Date().toISOString() })
+        .run()
+      log.info(`Generated and cached AI summary for session ${sessionId}`)
     }
+    return summary
   },
 
   /**
@@ -166,10 +140,7 @@ export const aiService = {
     _projectName: string,
     commitMessages: string[],
     maxCharsPerLine?: number
-  ): Promise<{
-    lines: Array<{ ticket: string | null; description: string }>
-    combinedTickets?: string[]
-  } | null> {
+  ): Promise<SessionGroupSummary | null> {
     const lineCap = maxCharsPerLine ?? 80
     // Above this many tickets, per-ticket lines blow past Stripe's 500-char
     // line cap. Switch to a single combined summary with the ticket list
@@ -274,90 +245,51 @@ export const aiService = {
         ].join('\n')
       }
 
-      const attempt = async (
-        cap: number
-      ): Promise<{
-        lines: Array<{ ticket: string | null; description: string }>
-        combinedTickets?: string[]
-      } | null> => {
-        try {
-          const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': apiKey,
-              'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify({
-              model: 'claude-haiku-4-5-20251001',
-              max_tokens: useCombinedSummary ? 150 : hasMultipleTickets ? 300 : 100,
-              messages: [{ role: 'user', content: buildPrompt(cap) }]
-            })
-          })
-          if (!response.ok) return null
-          const data = await response.json()
-          const summary = data.content?.[0]?.type === 'text' ? data.content[0].text?.trim() : null
-          if (!summary) return null
-          const looksLikeRefusal =
-            summary.toLowerCase().includes("i don't have access") ||
-            summary.toLowerCase().includes("i don't have") ||
-            summary.toLowerCase().includes('please provide') ||
-            summary.toLowerCase().includes('i cannot')
-          if (looksLikeRefusal) return null
-          if (useCombinedSummary) {
-            // Collapse any accidental multi-line response to a single line
-            const single = summary
-              .split('\n')
-              .map((l: string) => l.trim())
-              .filter((l: string) => l)
-              .join(' ')
-            return {
-              lines: [{ ticket: null, description: single }],
-              combinedTickets: [...tickets]
-            }
+      const parse = (summary: string): SessionGroupSummary | null => {
+        const lower = summary.toLowerCase()
+        const looksLikeRefusal =
+          lower.includes("i don't have") ||
+          lower.includes('please provide') ||
+          lower.includes('i cannot')
+        if (looksLikeRefusal) return null
+        if (useCombinedSummary) {
+          // Collapse any accidental multi-line response to a single line
+          const single = summary
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l)
+            .join(' ')
+          return {
+            source: 'ai',
+            lines: [{ ticket: null, description: single }],
+            combinedTickets: [...tickets]
           }
-          if (hasMultipleTickets) {
-            const aiLines = summary
-              .split('\n')
-              .map((l: string) => l.replace(/^[-•*]\s*/, '').trim())
-              .filter((l: string) => l)
-            const allTicketKeys = [...tickets, ...(unticketedCommits.length > 0 ? [null] : [])]
-            return {
-              lines: allTicketKeys.map((ticket, i) => ({
-                ticket,
-                description:
-                  aiLines[i] ?? (ticket ? ticketCommits.get(ticket)![0] : unticketedCommits[0])
-              }))
-            }
-          }
-          const ticket = tickets.length === 1 ? tickets[0] : null
-          return { lines: [{ ticket, description: summary }] }
-        } catch (err) {
-          log.warn('AI invoice summary attempt failed:', err)
-          return null
         }
+        if (hasMultipleTickets) {
+          const aiLines = summary
+            .split('\n')
+            .map((l) => l.replace(/^[-•*]\s*/, '').trim())
+            .filter((l) => l)
+          const allTicketKeys = [...tickets, ...(unticketedCommits.length > 0 ? [null] : [])]
+          // Lines are matched to tickets by position, so a missing one would mislabel the rest.
+          if (aiLines.length < allTicketKeys.length) return null
+          return {
+            source: 'ai',
+            lines: allTicketKeys.map((ticket, i) => ({ ticket, description: aiLines[i] }))
+          }
+        }
+        const ticket = tickets.length === 1 ? tickets[0] : null
+        return { source: 'ai', lines: [{ ticket, description: summary }] }
       }
 
-      const overCap = (
-        result: { lines: Array<{ ticket: string | null; description: string }> } | null,
-        cap: number
-      ): boolean => !!result && result.lines.some((l) => l.description.length > cap)
-
-      let result = await attempt(lineCap)
-      if (overCap(result, lineCap)) {
-        const overage = result!.lines.filter((l) => l.description.length > lineCap).length
-        log.warn(
-          `AI line description over cap (${overage} of ${result!.lines.length} lines > ${lineCap} chars), regenerating`
-        )
-        result = await attempt(Math.max(40, lineCap - 20))
-      }
-      if (result && !overCap(result, lineCap)) {
-        return result
-      }
-      if (result) {
-        log.warn(
-          `AI line descriptions still over cap after retry; falling through to commit-based fallback`
-        )
+      const maxTokens = useCombinedSummary ? 150 : hasMultipleTickets ? 300 : 100
+      // askClaude retries failed requests; the second pass here is for unusable answers.
+      for (const cap of [lineCap, Math.max(40, lineCap - 20)]) {
+        const summary = await askClaude(apiKey, buildPrompt(cap), maxTokens, 'line description')
+        if (!summary) break
+        const result = parse(summary)
+        if (result && result.lines.every((l) => l.description.length <= lineCap)) return result
+        log.warn(`AI line description ${result ? `over ${lineCap} chars` : 'unusable'}`)
       }
     }
 
@@ -372,11 +304,14 @@ export const aiService = {
       if (unticketedCommits.length > 0) {
         lines.push({ ticket: null, description: unticketedCommits[0] })
       }
-      return { lines }
+      return { source: 'commit', lines }
     }
 
     const fallback = cached.length > 0 ? cached[0].summary : commitMessages[0]
-    return { lines: [{ ticket: null, description: fallback }] }
+    return {
+      source: cached.length > 0 ? 'ai' : 'commit',
+      lines: [{ ticket: null, description: fallback }]
+    }
   },
 
   /**
@@ -396,7 +331,7 @@ export const aiService = {
       includeDailyBreakdown?: boolean
       brief?: boolean
     }
-  ): Promise<string | null> {
+  ): Promise<SourcedText | null> {
     const db = getDb()
 
     // Build project filter conditions (without date — we filter dates in JS
@@ -649,7 +584,7 @@ export const aiService = {
           dailyGrouped,
           cachedByProject
         )
-        if (aiSummary) return aiSummary
+        if (aiSummary) return { text: aiSummary, source: 'ai' }
       }
     }
 
@@ -664,7 +599,7 @@ export const aiService = {
       for (const [, msgs] of grouped) {
         for (const item of groupByTicket(msgs)) allItems.push(item)
       }
-      return allItems.join('; ')
+      return { text: allItems.join('; '), source: 'commit' }
     }
 
     if (opts.includeOverall) {
@@ -690,7 +625,7 @@ export const aiService = {
       }
     }
 
-    return lines.join('\n').trim()
+    return { text: lines.join('\n').trim(), source: 'commit' }
   },
 
   /** @internal Call Claude API to summarize commit messages grouped by project */
@@ -860,39 +795,9 @@ export const aiService = {
         ? 1500
         : 500
 
-    try {
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01'
-        },
-        body: JSON.stringify({
-          model: 'claude-haiku-4-5-20251001',
-          max_tokens: maxTokens,
-          messages: [{ role: 'user', content: prompt }]
-        })
-      })
-
-      if (!response.ok) {
-        const errorText = await response.text()
-        log.error(`Report summary API error (${response.status}):`, errorText)
-        return null
-      }
-
-      const data = await response.json()
-      const summary = data.content?.[0]?.type === 'text' ? data.content[0].text : null
-
-      if (summary) {
-        log.info(`Generated AI report summary from ${totalCount} commits`)
-      }
-
-      return summary
-    } catch (error) {
-      log.error('Failed to generate AI report summary:', error)
-      return null
-    }
+    const summary = await askClaude(apiKey, prompt, maxTokens, 'report summary')
+    if (summary) log.info(`Generated AI report summary from ${totalCount} commits`)
+    return summary
   }
 }
 

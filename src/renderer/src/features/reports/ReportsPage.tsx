@@ -47,6 +47,9 @@ import {
   calendarDayRange
 } from '../../../../shared/reporting-calendar'
 import { useGenerateReport } from './use-reports'
+import { useImportStatus } from '@/features/sessions/use-import-status'
+import { TextSourceBadge } from '@/components/shared/TextSourceBadge'
+import type { SourcedText, TextSource } from '../../../../shared/types/text-source'
 import { computeHumanMinutes } from '../../../../shared/earnings'
 import type {
   ReportFormat,
@@ -493,12 +496,14 @@ function SummaryCard({
 function ReportFooter({
   summary,
   workSummary,
+  workSummarySource,
   onGenerateSummary,
   isGenerating,
   hasApiKey
 }: {
   summary: ReportSummary
   workSummary: string | null
+  workSummarySource?: TextSource
   onGenerateSummary: (
     useAi: boolean,
     options: { includeOverall: boolean; includeDailyBreakdown: boolean; brief?: boolean }
@@ -595,8 +600,11 @@ function ReportFooter({
           {/* Work Summary */}
           <div className="rounded-md border border-[var(--surface-border)] bg-[var(--background-elevated)] p-3">
             <div className="mb-2 flex items-center justify-between">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                Work Summary
+              <div className="flex items-center gap-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  Work Summary
+                </div>
+                {workSummarySource && <TextSourceBadge source={workSummarySource} />}
               </div>
               <div className="flex gap-1">
                 {workSummary && (
@@ -1320,7 +1328,11 @@ function ExportModal({
     async (useAi: boolean, brief?: boolean): Promise<string | null> => {
       const opts = { includeOverall, includeDailyBreakdown, ...(brief ? { brief: true } : {}) }
       const result = await window.api.ai.generateReportSummary(report.filters, useAi, opts)
-      return result.success ? result.data : null
+      if (!result.success || !result.data) return null
+      if (useAi && result.data.source !== 'ai') {
+        toast.warning('The AI summary failed, so this export uses your commit messages.')
+      }
+      return result.data.text
     },
     [report.filters, includeOverall, includeDailyBreakdown]
   )
@@ -1673,7 +1685,7 @@ export function ReportsPage(): React.JSX.Element {
   const [customStart, setCustomStart] = useState('')
   const [customEnd, setCustomEnd] = useState('')
   const [report, setReport] = useState<ReportResult | null>(null)
-  const [aiSummary, setAiSummary] = useState<string | null>(null)
+  const [aiSummary, setAiSummary] = useState<SourcedText | null>(null)
   const [isGeneratingAi, setIsGeneratingAi] = useState(false)
   const [exportModalOpen, setExportModalOpen] = useState(false)
 
@@ -1681,6 +1693,7 @@ export function ReportsPage(): React.JSX.Element {
   const { data: allProjects } = useProjects()
   const presentationMode = usePresentationMode()
   const generateMutation = useGenerateReport()
+  const importStatus = useImportStatus()
 
   const { data: settingsData } = useQuery({
     queryKey: ['settings', 'all'],
@@ -1754,12 +1767,16 @@ export function ReportsPage(): React.JSX.Element {
         )
         if (result.success && result.data) {
           setAiSummary(result.data)
-          toast.success(useAi ? 'AI summary generated' : 'Git summary generated')
-          return result.data
+          if (useAi && result.data.source !== 'ai') {
+            toast.warning('The AI summary failed, so this uses your commit messages.')
+          } else {
+            toast.success(useAi ? 'AI summary generated' : 'Git summary generated')
+          }
+          return result.data.text
         } else {
           toast.error(
             useAi
-              ? 'Could not generate AI summary. Check your API key in Settings.'
+              ? 'Nothing to summarize: no git commits found for this time range.'
               : 'No git commits found for this time range.'
           )
           return null
@@ -1779,10 +1796,31 @@ export function ReportsPage(): React.JSX.Element {
     return buildReportFilename(report, clients ?? undefined, allProjects ?? undefined)
   }, [report, clients, allProjects])
 
+  // Stays on a report made before loading finished, even after the data is ready.
+  const reportMayBeIncomplete =
+    report && (!importStatus.finishedAt || report.generatedAt < importStatus.finishedAt)
   const isEmpty = report && (!report.summary || report.summary.totalSessions === 0)
 
   return (
     <div className="flex h-full flex-col">
+      {reportMayBeIncomplete && (
+        <div
+          role="alert"
+          className="flex items-center gap-3 border-b border-[var(--surface-border)] px-4 py-2 text-[12px] text-amber-400"
+        >
+          This report was made before all session data loaded, so hours may be missing.
+          {importStatus.state === 'ready' && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleGenerate}
+              disabled={generateMutation.isPending}
+            >
+              Generate again
+            </Button>
+          )}
+        </div>
+      )}
       {/* Filter bar */}
       <div className="border-b border-[var(--surface-border)]">
         <div className="flex flex-wrap items-center gap-2 px-4 py-3">
@@ -1958,7 +1996,8 @@ export function ReportsPage(): React.JSX.Element {
       {report && !isEmpty && report.summary && (
         <ReportFooter
           summary={report.summary}
-          workSummary={aiSummary}
+          workSummary={aiSummary?.text ?? null}
+          workSummarySource={aiSummary?.source}
           onGenerateSummary={handleGenerateSummary}
           isGenerating={isGeneratingAi}
           hasApiKey={hasApiKey ?? false}

@@ -3,8 +3,10 @@ import log from 'electron-log/main.js'
 import { credentialService } from '../services/credential-service'
 import { stripeService, clearStripeCache } from '../services/stripe-service'
 import { invoiceService } from '../services/invoice-service'
+import { importSessionsBeforeBilling } from '../services/session-import-gate'
 import { getDb } from '../db'
-import { invoices } from '../db/schema/invoices'
+import { invoices, invoiceDateShifts } from '../db/schema/invoices'
+import { isValidDateShift } from '../../shared/invoice-date-shift'
 import { eq } from 'drizzle-orm'
 import { retainInvoiceBillingRefs } from '../services/session-billing'
 import {
@@ -355,6 +357,19 @@ export function registerInvoiceHandlers(): void {
     'invoice:createDraftInvoice',
     async (_event, request: CreateInvoiceRequest): Promise<IpcResult<DraftInvoice>> => {
       try {
+        if (request.dateShift) {
+          const { days, reason, disclosed } = request.dateShift
+          if (!isValidDateShift(request.dateShift))
+            return ipcError(
+              'INVALID_DATE_SHIFT',
+              'Shifting invoice dates needs a number of days and a reason.'
+            )
+          getDb()
+            .insert(invoiceDateShifts)
+            .values({ operationId: request.operationId, days, reason: reason.trim(), disclosed })
+            .onConflictDoNothing()
+            .run()
+        }
         const created = await stripeService.createDraftInvoice(request)
         const localId = persistDraft(request.clientId, created, request.operationId)
         return ipcSuccess({ ...created.draft, localId })
@@ -411,6 +426,7 @@ export function registerInvoiceHandlers(): void {
       request: { clientId: number; startDate: string; endDate: string; projectId?: number }
     ): Promise<IpcResult<GenerateLineItemsResult>> => {
       try {
+        await importSessionsBeforeBilling()
         const result = await invoiceService.generateLineItems(
           request.clientId,
           request.startDate,

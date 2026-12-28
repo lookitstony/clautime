@@ -157,3 +157,41 @@ it('announces a project created after its git-history check like any discovered 
   await vi.advanceTimersByTimeAsync(0)
   expect(correlate).toHaveBeenCalledTimes(1)
 })
+
+it('reports the startup import as loading until sessions are imported and attributed', async () => {
+  const { getStartupImportStatus } = await import('./session-import-gate')
+  const { clientProjectService } = await import('./client-project-service')
+  vi.spyOn(fileWatcherService, '_notifyRenderer').mockReturnValue()
+
+  vi.mocked(sessionService.scanSessions).mockRejectedValueOnce(new Error('scan failed'))
+  expect(getStartupImportStatus().state).toBe('importing')
+  await fileWatcherService._runStartupScan()
+  expect(getStartupImportStatus()).toEqual({ state: 'failed', finishedAt: null })
+
+  // Another scan holds the lock: starting now would be skipped and look finished.
+  sessionService._scanInProgress = true
+  vi.mocked(sessionService.scanSessions).mockClear()
+  vi.mocked(sessionService.scanSessions).mockResolvedValueOnce({
+    newSessions: 0,
+    updatedFiles: 0,
+    totalFiles: 0,
+    durationMs: 0,
+    attributedCount: 0
+  })
+  let stateWhileAttributing = ''
+  vi.mocked(clientProjectService.attributeSessions).mockImplementationOnce(() => {
+    stateWhileAttributing = getStartupImportStatus().state
+    return 0
+  })
+  const startup = fileWatcherService._runStartupScan()
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(sessionService.scanSessions).not.toHaveBeenCalled()
+  sessionService._scanInProgress = false
+  await vi.advanceTimersByTimeAsync(100)
+  await startup
+  expect(stateWhileAttributing).not.toBe('ready')
+  expect(getStartupImportStatus()).toMatchObject({
+    state: 'ready',
+    finishedAt: expect.any(String)
+  })
+})

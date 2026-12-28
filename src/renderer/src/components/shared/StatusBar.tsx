@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react'
-import { WifiOff } from 'lucide-react'
+import { LoaderCircle, TriangleAlert, WifiOff } from 'lucide-react'
 import { useTodayStats } from '@/features/live/use-live'
 import { useSessions, useSessionStats } from '@/features/sessions/use-sessions'
 import { useClients } from '@/features/clients/use-clients'
 import { useSessionIdsWithCommits } from '@/features/git/use-git'
+import { useImportStatus } from '@/features/sessions/use-import-status'
 
 function formatTokens(n: number): string {
   if (n >= 999_500) return `${(n / 1_000_000).toFixed(1)}M`
@@ -20,6 +21,7 @@ export function StatusBar(): React.JSX.Element {
   const { data: clients } = useClients()
   const { data: sessionIdsWithCommits } = useSessionIdsWithCommits()
   const allStats = useSessionStats(allSessions, clients, sessionIdsWithCommits)
+  const importState = useImportStatus().state
   const [isOnline, setIsOnline] = useState(navigator.onLine)
 
   useEffect(() => {
@@ -65,6 +67,18 @@ export function StatusBar(): React.JSX.Element {
           {' · '}
           {commits} commit{commits !== 1 ? 's' : ''}
         </span>
+        {importState === 'importing' && (
+          <span className="flex items-center gap-1 text-amber-400">
+            <LoaderCircle size={10} className="animate-spin" />
+            Loading session data: hours and reports may be incomplete
+          </span>
+        )}
+        {importState === 'failed' && (
+          <span className="flex items-center gap-1 text-red-400">
+            <TriangleAlert size={10} />
+            Session data failed to load: hours may be missing. Restart ClauTime.
+          </span>
+        )}
         {!isOnline && (
           <span className="flex items-center gap-1 text-amber-400">
             <WifiOff size={10} />

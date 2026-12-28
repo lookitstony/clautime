@@ -1,7 +1,14 @@
 import type Database from 'better-sqlite3'
 
+/** Disposable fixtures only: restore the schema preceding migration 0053. */
+export function removeInvoiceDateShifts(sqlite: Database.Database): void {
+  sqlite.exec('DROP TABLE IF EXISTS invoice_date_shifts')
+  sqlite.prepare('DELETE FROM __drizzle_migrations WHERE created_at = ?').run(1790640000004)
+}
+
 /** Disposable fixtures only: restore the schema preceding migration 0052. */
 export function removeProjectRootCommit(sqlite: Database.Database): void {
+  removeInvoiceDateShifts(sqlite)
   if (
     sqlite.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'root_commit'").get()
   )

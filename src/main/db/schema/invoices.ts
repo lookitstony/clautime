@@ -62,6 +62,21 @@ export const invoiceLineItems = sqliteTable(
   (table) => [index('idx_invoice_line_items_invoice_id').on(table.invoiceId)]
 )
 
+/**
+ * Private log of invoices whose printed dates were moved. Written before Stripe is called and
+ * keyed by the draft's operation, so it survives a resumed draft. Never sent to Stripe.
+ */
+export const invoiceDateShifts = sqliteTable('invoice_date_shifts', {
+  operationId: text('operation_id').primaryKey(),
+  days: integer('days').notNull(),
+  reason: text('reason').notNull(),
+  /** Whether the invoice memo states the real work dates. */
+  disclosed: integer('disclosed', { mode: 'boolean' }).notNull(),
+  createdAt: text('created_at')
+    .notNull()
+    .$defaultFn(() => new Date().toISOString())
+})
+
 export type InvoiceRow = typeof invoices.$inferSelect
 export type NewInvoiceRow = typeof invoices.$inferInsert
 export type InvoiceLineItemRow = typeof invoiceLineItems.$inferSelect

@@ -5,6 +5,7 @@
  * the real app until the page is reloaded. Nothing leaves the browser.
  */
 import { ipcSuccess, ipcError, type IpcResult } from '../../../shared/types/ipc'
+import type { SourcedText } from '../../../shared/types/text-source'
 import type {
   Session,
   SessionFilters,
@@ -14,7 +15,8 @@ import type {
   TimeBreakdownDay,
   GapAnalysis,
   ModelUsageAggregate,
-  ModelUsageFilters
+  ModelUsageFilters,
+  StartupImportStatus
 } from '../../../shared/types/session'
 import type {
   Client,
@@ -287,14 +289,14 @@ function generateLineItems(req: {
         return a + Math.round((s.durationMinutes / 60) * rate * 100)
       }, 0)
       const names = [...new Set(list.map((s) => projectName(s)))]
-      const desc =
-        list.map((s) => aiSummaries.get(s.id)).find(Boolean) ??
-        list.find((s) => s.description)?.description ??
-        'Development work'
+      const ai = list.map((s) => aiSummaries.get(s.id)).find(Boolean)
+      const written = list.find((s) => s.description)?.description
+      const desc = ai ?? written ?? 'Development work'
       const [m, d, y] = [lineDate.slice(5, 7), lineDate.slice(8, 10), lineDate.slice(2, 4)]
       return {
         lineDate,
         description: `${m}/${d}/${y} ${names.join(', ')}: ${desc}`,
+        descriptionSource: ai ? 'ai' : written ? 'commit' : 'basic',
         amountCents,
         durationMinutes: minutes,
         sessionIds: list.map((s) => s.id),
@@ -305,7 +307,7 @@ function generateLineItems(req: {
   const memo = lineItems.length
     ? `Development services for ${client?.name ?? 'client'}, ${req.startDate} through ${req.endDate}. Includes feature work, code review, and deployment support tracked automatically from Claude Code sessions.`
     : null
-  return { lineItems, memo }
+  return { lineItems, memo, memoSource: 'basic' }
 }
 
 let nextInvoiceId = 1
@@ -338,6 +340,7 @@ function createLocalInvoice(
     periodEnd: req.periodEnd ?? null,
     testMode: true,
     createdAt,
+    dateShift: req.dateShift ? { ...req.dateShift, createdAt } : null,
     lineItems: req.lineItems.map((li, i) => ({
       id: i + 1,
       lineDate: req.lineMeta?.[i]?.lineDate ?? null,
@@ -593,6 +596,8 @@ export const mockApi = {
   },
 
   sessions: {
+    getImportStatus: () =>
+      ok<StartupImportStatus>({ state: 'ready', finishedAt: new Date(0).toISOString() }),
     scan: () => ok(emptyScan),
     reset: () => ok(undefined),
     rebuild: () => ok(emptyScan),
@@ -819,9 +824,10 @@ export const mockApi = {
       return ok(sessionIds.length)
     },
     generateReportSummary: (filters: { startDate: string; endDate: string }) =>
-      ok<string | null>(
-        `Across ${filters.startDate} – ${filters.endDate}, work focused on the Acme checkout platform (OAuth refresh, webhook idempotency, CSV export) and Northwind's data pipeline (batching improvements that cut nightly runs by more than half). Roughly a third of tracked time went to test coverage and review cycles, with steady daily momentum and no large idle gaps.`
-      )
+      ok<SourcedText | null>({
+        source: 'ai',
+        text: `Across ${filters.startDate} – ${filters.endDate}, work focused on the Acme checkout platform (OAuth refresh, webhook idempotency, CSV export) and Northwind's data pipeline (batching improvements that cut nightly runs by more than half). Roughly a third of tracked time went to test coverage and review cycles, with steady daily momentum and no large idle gaps.`
+      })
   },
 
   git: {

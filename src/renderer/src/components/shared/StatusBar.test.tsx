@@ -28,7 +28,11 @@ beforeEach(() => {
       })
     },
     sessions: {
-      getAll: vi.fn().mockResolvedValue({ success: true, data: [] })
+      getAll: vi.fn().mockResolvedValue({ success: true, data: [] }),
+      getImportStatus: vi.fn().mockResolvedValue({
+        success: true,
+        data: { state: 'ready', finishedAt: '2026-01-01T00:00:00.000Z' }
+      })
     },
     clientProjects: {
       getClients: vi.fn().mockResolvedValue({ success: true, data: [] })
@@ -60,6 +64,27 @@ describe('StatusBar', () => {
     expect(window.api.sessions.getAll).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('status'))
     await waitFor(() => expect(window.api.sessions.getAll).toHaveBeenCalledTimes(1))
+  })
+
+  it('warns that hours may be incomplete until session data has loaded', async () => {
+    vi.mocked(window.api.sessions.getImportStatus).mockResolvedValueOnce({
+      success: true,
+      data: { state: 'importing', finishedAt: null }
+    })
+    render(<StatusBar />, { wrapper: createWrapper() })
+    expect(await screen.findByText(/Loading session data/)).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByText(/Loading session data/)).toBeNull(), {
+      timeout: 3000
+    })
+  })
+
+  it('says so when session data failed to load', async () => {
+    vi.mocked(window.api.sessions.getImportStatus).mockResolvedValue({
+      success: true,
+      data: { state: 'failed', finishedAt: null }
+    })
+    render(<StatusBar />, { wrapper: createWrapper() })
+    expect(await screen.findByText(/failed to load/)).toBeInTheDocument()
   })
 
   it('toggles between today and all-time when clicked', async () => {
