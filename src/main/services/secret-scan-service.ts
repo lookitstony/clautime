@@ -601,6 +601,80 @@ function makeGlobalRegex(p: PatternDef): RegExp {
   return new RegExp(p.source, p.flags + 'g')
 }
 
+function toPatternDef(p: CustomSecretPattern): PatternDef {
+  return {
+    id: `custom:${p.id}`,
+    label: p.label,
+    source: p.source,
+    flags: p.flags,
+    severity: p.severity,
+    redactLabel: p.redactLabel
+  }
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+type FindingRow = typeof secretFindings.$inferSelect
+
+/**
+ * Replace the findings' secrets on their own lines. A custom pattern counts as redacted only if it
+ * matched and left valid JSON valid: these files are also what tracked time is read from.
+ */
+function redactContent(
+  content: string,
+  findings: FindingRow[],
+  findPattern: (id: string) => PatternDef | undefined
+): { content: string; redacted: FindingRow[] } {
+  const original = content.split('\n')
+  const lines = [...original]
+  const wholeJson = findings.some((f) => f.secretType.startsWith('custom:')) && isJson(content)
+  const outcomes = new Map<string, boolean>()
+
+  const redactCustom = (index: number, pattern: PatternDef): boolean => {
+    const line = lines[index]
+    if (line === undefined) return false
+    const label = `[${JSON.stringify(pattern.redactLabel || pattern.label).slice(1, -1)}]`
+    let matched = false
+    const replaced = line.replace(makeGlobalRegex(pattern), (match) => {
+      if (!match) return match
+      matched = true
+      return label
+    })
+    // Another pattern on this line may already have removed the same secret.
+    if (!matched) return !!original[index].match(makeGlobalRegex(pattern))?.some(Boolean)
+    if (isJson(line) && !isJson(replaced)) return false
+    lines[index] = replaced
+    if (wholeJson && !isJson(lines.join('\n'))) {
+      lines[index] = line
+      return false
+    }
+    return true
+  }
+
+  const redacted = findings.filter((finding) => {
+    const key = `${finding.lineNumber}:${finding.secretType}`
+    const known = outcomes.get(key)
+    if (known !== undefined) return known
+    const index = finding.lineNumber - 1
+    const pattern = findPattern(finding.secretType)
+    let done = !!pattern
+    if (pattern?.id.startsWith('custom:')) done = redactCustom(index, pattern)
+    else if (pattern && index < lines.length) {
+      lines[index] = lines[index].replace(makeGlobalRegex(pattern), `[${pattern.redactLabel}]`)
+    }
+    outcomes.set(key, done)
+    return done
+  })
+  return { content: lines.join('\n'), redacted }
+}
+
 /** Safe preview — length hint only, no actual secret content */
 function redactedPreview(secret: string): string {
   return `${secret.length} chars`
@@ -948,16 +1022,7 @@ export const secretScanService = {
     // Merge built-in + enabled custom patterns
     const customPatterns = this.getCustomPatterns()
       .filter((p) => p.enabled)
-      .map(
-        (p): PatternDef => ({
-          id: `custom:${p.id}`,
-          label: p.label,
-          source: p.source,
-          flags: p.flags,
-          severity: p.severity,
-          redactLabel: p.redactLabel
-        })
-      )
+      .map(toPatternDef)
     const allPatterns = [...PATTERN_DEFS, ...customPatterns].map((patternDef) => ({
       patternDef,
       regex: makeGlobalRegex(patternDef)
@@ -977,6 +1042,10 @@ export const secretScanService = {
         let match: RegExpExecArray | null
 
         while ((match = regex.exec(line)) !== null) {
+          if (!match[0]) {
+            regex.lastIndex++ // an empty match would repeat forever
+            continue
+          }
           findings.push({
             sourceFile: filePath,
             lineNumber: i + 1,
@@ -1046,52 +1115,38 @@ export const secretScanService = {
       }
 
       let totalRedacted = 0
+      const findPattern = this._patternFinder()
 
       for (const [filePath, findings] of byFile) {
         try {
           const content = await readFile(filePath, 'utf-8')
-          const lines = content.split('\n')
-
-          // F03: Build set of lines that have findings, keyed by line number
-          const findingsByLine = new Map<number, typeof findings>()
-          for (const f of findings) {
-            const existing = findingsByLine.get(f.lineNumber) || []
-            existing.push(f)
-            findingsByLine.set(f.lineNumber, existing)
+          // F03: Only modify lines that have findings
+          const result = redactContent(content, findings, findPattern)
+          const { redacted } = result
+          if (redacted.length < findings.length) {
+            log.warn(
+              `secret-scan: ${findings.length - redacted.length} custom findings in ${filePath} could not be redacted safely`
+            )
           }
-
-          // Only modify lines that have findings
-          for (const [lineNum, lineFindings] of findingsByLine) {
-            const lineIdx = lineNum - 1
-            if (lineIdx >= lines.length) continue
-
-            let line = lines[lineIdx]
-            // Get unique pattern types on this line
-            const patternIds = new Set(lineFindings.map((f) => f.secretType))
-            for (const patternId of patternIds) {
-              const patternDef = PATTERN_DEFS.find((p) => p.id === patternId)
-              if (!patternDef) continue
-              const regex = makeGlobalRegex(patternDef)
-              line = line.replace(regex, `[${patternDef.redactLabel}]`)
-            }
-            lines[lineIdx] = line
-          }
+          if (redacted.length === 0) continue
 
           // Atomic write
           const tmpPath = `${filePath}.tmp`
-          await writeFile(tmpPath, lines.join('\n'), 'utf-8')
+          await writeFile(tmpPath, result.content, 'utf-8')
           await rename(tmpPath, filePath)
 
           // Update all findings for this file and its scan state with the new file stats
           const now = new Date().toISOString()
           const newStat = await stat(filePath)
           db.transaction((tx) => {
-            for (const finding of findings) {
+            for (const finding of redacted) {
               tx.update(secretFindings)
                 .set({ status: 'redacted', redactedAt: now })
                 .where(eq(secretFindings.id, finding.id))
                 .run()
             }
+            // Leftovers need the file scanned again, so leave its old state in place.
+            if (redacted.length < findings.length) return
             tx.update(secretScanState)
               .set({
                 lastModifiedAt: newStat.mtime.toISOString(),
@@ -1102,7 +1157,7 @@ export const secretScanService = {
               .run()
           })
 
-          totalRedacted += findings.length
+          totalRedacted += redacted.length
         } catch (err) {
           log.error(`secret-scan: Failed to redact file ${filePath}:`, err)
         }
@@ -1243,22 +1298,14 @@ export const secretScanService = {
 
       if (!finding || finding.status !== 'found') return
 
-      const patternDef = PATTERN_DEFS.find((p) => p.id === finding.secretType)
-      if (!patternDef) return
-
       const content = await readFile(finding.sourceFile, 'utf-8')
-      const lines = content.split('\n')
-
-      if (finding.lineNumber - 1 < lines.length) {
-        const regex = makeGlobalRegex(patternDef)
-        lines[finding.lineNumber - 1] = lines[finding.lineNumber - 1].replace(
-          regex,
-          `[${patternDef.redactLabel}]`
-        )
+      const result = redactContent(content, [finding], this._patternFinder())
+      if (result.redacted.length === 0) {
+        throw new Error('This secret could not be redacted safely and is still in the file')
       }
 
       const tmpPath = `${finding.sourceFile}.tmp`
-      await writeFile(tmpPath, lines.join('\n'), 'utf-8')
+      await writeFile(tmpPath, result.content, 'utf-8')
       await rename(tmpPath, finding.sourceFile)
 
       const now = new Date().toISOString()
@@ -1317,6 +1364,12 @@ export const secretScanService = {
   _getCustomPatternsPath(): string {
     const claudeDir = settingsService.getSetting('claude_dir') || join(homedir(), '.claude')
     return join(claudeDir, 'custom-secret-patterns.json')
+  },
+
+  /** Look up a finding's pattern, including custom ones that have since been turned off. */
+  _patternFinder(): (id: string) => PatternDef | undefined {
+    const patterns = [...PATTERN_DEFS, ...this.getCustomPatterns().map(toPatternDef)]
+    return (id) => patterns.find((p) => p.id === id)
   },
 
   /** Load user-defined custom patterns from JSON file (migrates from settings DB on first call) */

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
@@ -133,3 +133,86 @@ it.each(['all', 'one'])(
     if (mode === 'all') expect(inFile).toBe(false)
   }
 )
+
+describe('redacting custom patterns', () => {
+  const custom = (source: string, enabled = true): void => {
+    vi.mocked(secretScanService.getCustomPatterns).mockReturnValue([
+      {
+        id: 'mine',
+        label: 'Mine',
+        source,
+        flags: '',
+        severity: 'high',
+        redactLabel: 'MY "$&" KEY',
+        enabled
+      } as ReturnType<typeof secretScanService.getCustomPatterns>[number]
+    ])
+  }
+  const redact = {
+    all: () => secretScanService.redactFindings(),
+    one: async () =>
+      secretScanService.redactFinding(db.select().from(secretFindings).get()!.id).catch(() => {})
+  }
+  const statuses = (): string[] =>
+    db
+      .select()
+      .from(secretFindings)
+      .all()
+      .map((row) => row.status)
+
+  it.each(['all', 'one'] as const)('removes the secret and keeps valid JSON (%s)', async (mode) => {
+    const file = join(dir, 'a.jsonl')
+    await writeFile(file, JSON.stringify({ text: 'use zz-123 now' }))
+    custom('zz-[0-9]+')
+    await secretScanService.scanFile(file, state)
+    custom('zz-[0-9]+', false)
+    await redact[mode]()
+    expect(JSON.parse(await readFile(file, 'utf-8'))).toEqual({ text: 'use [MY "$&" KEY] now' })
+    expect(statuses()).toEqual(['redacted'])
+  })
+
+  it.each(['all', 'one'] as const)(
+    'leaves the line and finding alone when redacting would break the JSON (%s)',
+    async (mode) => {
+      const file = join(dir, 'a.jsonl')
+      const before = JSON.stringify({ text: 'zz-123', timestamp: '2026-01-01' })
+      await writeFile(file, before)
+      custom('zz-.*')
+      await secretScanService.scanFile(file, state)
+      await redact[mode]()
+      expect(await readFile(file, 'utf-8')).toBe(before)
+      expect(statuses()).toEqual(['found'])
+    }
+  )
+
+  it('leaves a multi-line JSON file valid', async () => {
+    const file = join(dir, 'chat.json')
+    const before = JSON.stringify({ text: 'zz-123', next: 1 }, null, 2)
+    await writeFile(file, before)
+    custom('zz-.*')
+    await secretScanService.scanFile(file, state)
+    expect(await secretScanService.redactFindings()).toBe(0)
+    expect(await readFile(file, 'utf-8')).toBe(before)
+  })
+
+  it('redacts what it can and scans the file again for the rest', async () => {
+    const file = join(dir, 'a.jsonl')
+    await writeFile(file, `${JSON.stringify({ a: KEY })}\n${JSON.stringify({ b: 'zz-1' })}`)
+    custom('zz-[0-9]+')
+    await secretScanService.scanFile(file, state)
+    vi.mocked(secretScanService.getCustomPatterns).mockReturnValue([])
+    expect(await secretScanService.redactFindings()).toBe(1)
+    const text = await readFile(file, 'utf-8')
+    expect(text).not.toContain(KEY)
+    expect(text).toContain('zz-1')
+    expect(statuses().sort()).toEqual(['found', 'redacted'])
+    expect(db.select().from(secretScanState).get()?.lastModifiedAt).toBe(state.mtime.toISOString())
+  })
+
+  it('does not hang on a pattern that can match nothing', async () => {
+    const file = join(dir, 'a.jsonl')
+    await writeFile(file, 'b zzz b')
+    custom('z*')
+    expect(await secretScanService.scanFile(file, state)).toBe(1)
+  })
+})
