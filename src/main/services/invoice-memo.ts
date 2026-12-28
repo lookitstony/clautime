@@ -4,6 +4,43 @@ import { askClaude } from './ask-claude'
 /** Models can't count characters, so ask for well under the budget instead of right up to it. */
 const TARGET_CHARS = 350
 
+/** Cut text at a word so it fits, marking that it was cut. */
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text
+  const cut = text.slice(0, max - 3)
+  return `${cut.slice(0, cut.lastIndexOf(' ') > 0 ? cut.lastIndexOf(' ') : undefined).trimEnd()}...`
+}
+
+/**
+ * Put a day's work items under its header. Commit messages can be any length, so when the whole
+ * text is over the limit the longest items are cut to an equal share; short ones stay whole.
+ */
+export function buildLineDescription(
+  header: string,
+  summary: {
+    lines: Array<{ ticket: string | null; description: string }>
+    combinedTickets?: string[]
+  },
+  limit: number
+): string {
+  const { lines, combinedTickets } = summary
+  const assemble = (max: number): string => {
+    const items = lines.map(
+      ({ ticket, description }) => `${ticket ? `${ticket}: ` : ''}${clip(description, max)}`
+    )
+    if (combinedTickets?.length) return `${header} ${combinedTickets.join(', ')} — ${items[0]}`
+    return items.length === 1
+      ? `${header} ${items[0]}`
+      : `${header}\n${items.map((item) => `  ${item}`).join('\n')}`
+  }
+  // Largest per-item length that fits; below 20 characters the items say nothing useful.
+  for (let max = limit; max > 20; max -= 5) {
+    const text = assemble(max)
+    if (text.length <= limit) return text
+  }
+  return assemble(20)
+}
+
 /** Shorten a memo to the budget, keeping whole sentences where possible. */
 export function fitMemo(memo: string, budget: number): string {
   if (memo.length <= budget) return memo

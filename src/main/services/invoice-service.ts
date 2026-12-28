@@ -30,7 +30,7 @@ import { recordProviderObservation } from './folder-sync-invoice-records'
 import { retainCustomerReference, scopedCustomerReference } from './invoice-provider-scope'
 import { assertSharedBillingReady } from './folder-sync-billing-guard'
 import { aiService } from './ai-service'
-import { writeAiMemo } from './invoice-memo'
+import { buildLineDescription, writeAiMemo } from './invoice-memo'
 import { extractTicketId } from './ticket-id'
 import { draftDiscardRefusal, isStripeMissing } from './invoice-operation-resolution'
 import { providerOperationResolution } from './provider-operation-store'
@@ -348,21 +348,7 @@ export const invoiceService = {
         )
         if (result && result.lines.length > 0) {
           descriptionSource = result.source
-          if (result.combinedTickets && result.combinedTickets.length > 0) {
-            // Many-tickets mode: render the ticket list inline, then the summary
-            const ticketsStr = result.combinedTickets.join(', ')
-            description = `${header} ${ticketsStr} — ${result.lines[0].description}`
-          } else if (result.lines.length === 1) {
-            const line = result.lines[0]
-            const ticketPart = line.ticket ? `${line.ticket}: ` : ''
-            description = `${header} ${ticketPart}${line.description}`
-          } else {
-            const ticketLines = result.lines.map((line) => {
-              const ticketPart = line.ticket ? `${line.ticket}: ` : ''
-              return `  ${ticketPart}${line.description}`
-            })
-            description = `${header}\n${ticketLines.join('\n')}`
-          }
+          description = buildLineDescription(header, result, STRIPE_LINE_DESC_LIMIT)
         }
       } catch (err) {
         log.warn(

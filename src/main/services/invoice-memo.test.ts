@@ -7,7 +7,7 @@ vi.mock('electron-log/main.js', () => ({
 
 const askClaude = vi.fn()
 vi.mock('./ask-claude', () => ({ askClaude: (...a: unknown[]) => askClaude(...a) }))
-const { fitMemo, writeAiMemo } = await import('./invoice-memo')
+const { buildLineDescription, fitMemo, writeAiMemo } = await import('./invoice-memo')
 
 beforeEach(() => askClaude.mockReset())
 
@@ -60,4 +60,37 @@ it('shortens the memo instead of discarding it when both tries are too long', as
 it('returns null when the request fails', async () => {
   askClaude.mockResolvedValue(null)
   expect(await writeAiMemo(input)).toBeNull()
+})
+
+it('keeps commit messages whole when they fit', () => {
+  const lines = [
+    { ticket: 'ABC-1', description: 'fix login' },
+    { ticket: null, description: 'add export' }
+  ]
+  expect(buildLineDescription('12/14/26 Site:', { lines }, 500)).toBe(
+    '12/14/26 Site:\n  ABC-1: fix login\n  add export'
+  )
+})
+
+it('cuts only the long commit messages to fit the line limit', () => {
+  const lines = [
+    { ticket: 'ABC-1', description: 'fix login' },
+    { ticket: 'ABC-2', description: 'rework the importer '.repeat(40).trim() },
+    { ticket: 'ABC-3', description: 'tidy up reports '.repeat(40).trim() }
+  ]
+  const text = buildLineDescription('12/14/26 Site:', { lines }, 500)
+  expect(text.length).toBeLessThanOrEqual(500)
+  expect(text.length).toBeGreaterThan(440)
+  expect(text).toContain('ABC-1: fix login\n')
+  expect(text).toMatch(/ABC-2: rework .*\.\.\.\n {2}ABC-3: tidy .*\.\.\.$/)
+})
+
+it('cuts a single commit message with no spaces', () => {
+  const text = buildLineDescription(
+    '12/14/26 Site:',
+    { lines: [{ ticket: null, description: 'x'.repeat(900) }] },
+    500
+  )
+  expect(text.length).toBeLessThanOrEqual(500)
+  expect(text).toMatch(/xxx\.\.\.$/)
 })
