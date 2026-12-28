@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { secretFindings, secretScanState } from '../db/schema/secret-findings'
@@ -123,14 +123,14 @@ it.each(['all', 'one'])(
     const redact =
       mode === 'all' ? secretScanService.redactFindings() : secretScanService.redactFinding(id)
     await Promise.all([scan, redact])
-    const inFile = (await readFile(file, 'utf-8')).includes(KEY)
-    const found = db
-      .select()
-      .from(secretFindings)
-      .all()
-      .filter((row) => row.status === 'found')
-    expect(found).toHaveLength(inFile ? 1 : 0)
-    if (mode === 'all') expect(inFile).toBe(false)
+    expect(await readFile(file, 'utf-8')).not.toContain(KEY)
+    expect(
+      db
+        .select()
+        .from(secretFindings)
+        .all()
+        .map((row) => row.status)
+    ).toEqual(['redacted'])
   }
 )
 
@@ -209,10 +209,83 @@ describe('redacting custom patterns', () => {
     expect(db.select().from(secretScanState).get()?.lastModifiedAt).toBe(state.mtime.toISOString())
   })
 
+  it('removes the whole custom match when a built-in pattern covers part of it', async () => {
+    const file = join(dir, 'a.jsonl')
+    await writeFile(file, JSON.stringify({ text: `acct:12345 key:${KEY} end` }))
+    custom('acct:[0-9]+ key:[A-Z0-9]+')
+    expect(await secretScanService.scanFile(file, state)).toBe(2)
+    expect(await secretScanService.redactFindings()).toBe(2)
+    const { text } = JSON.parse(await readFile(file, 'utf-8'))
+    expect(text).toMatch(/^\[.*\] end$/)
+    expect(text).not.toMatch(/12345|AKIA/)
+  })
+
   it('does not hang on a pattern that can match nothing', async () => {
     const file = join(dir, 'a.jsonl')
     await writeFile(file, 'b zzz b')
     custom('z*')
     expect(await secretScanService.scanFile(file, state)).toBe(1)
   })
+})
+
+const scanWithRealState = async (file: string): Promise<number> => {
+  const { mtime, size } = await stat(file)
+  return secretScanService.scanFile(file, { mtime, size })
+}
+
+it('redacts every finding clicked while a scan is running', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, [KEY, KEY, ...Array(3000).fill('ordinary text '.repeat(60))].join('\n'))
+  await secretScanService.scanFile(file, state)
+  const ids = db
+    .select()
+    .from(secretFindings)
+    .all()
+    .map((row) => row.id)
+  const scan = secretScanService.scanFile(file, state)
+  await Promise.all([scan, ...ids.map((id) => secretScanService.redactFinding(id))])
+  expect(await readFile(file, 'utf-8')).not.toContain(KEY)
+  await expect(secretScanService.redactFinding(9999)).rejects.toThrow('refresh')
+})
+
+it('keeps ignored findings ignored after a rescan', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, `${KEY}\n${KEY}`)
+  await secretScanService.scanFile(file, state)
+  secretScanService.ignoreFinding(db.select().from(secretFindings).get()!.id)
+  await writeFile(file, `${KEY}\n${KEY}\n${KEY}`)
+  expect(await secretScanService.scanFile(file, state)).toBe(2)
+  const rows = db.select().from(secretFindings).all()
+  expect(rows.map((row) => [row.lineNumber, row.status])).toEqual([
+    [1, 'ignored'],
+    [2, 'found'],
+    [3, 'found']
+  ])
+})
+
+it('keeps a finding, and rescans, when its secret moved to another line', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, `${KEY}\nb`)
+  await scanWithRealState(file)
+  await writeFile(file, `new first line\n${KEY}\nb`)
+  expect(await secretScanService.redactFindings()).toBe(0)
+  expect(db.select().from(secretFindings).get()?.status).toBe('found')
+  const { size } = await stat(file)
+  expect(db.select().from(secretScanState).get()?.lastFileSize).not.toBe(size)
+})
+
+it('marks a redacted file as scanned only if nothing was added since its scan', async () => {
+  const file = join(dir, 'a.jsonl')
+  const storedSize = (): number | undefined => db.select().from(secretScanState).get()?.lastFileSize
+  await writeFile(file, KEY)
+  await scanWithRealState(file)
+  await secretScanService.redactFindings()
+  expect(storedSize()).toBe((await stat(file)).size)
+
+  await writeFile(file, KEY)
+  await scanWithRealState(file)
+  await writeFile(file, `${KEY}\nadded ${KEY}`)
+  await secretScanService.redactFindings()
+  expect(await readFile(file, 'utf-8')).toContain(KEY)
+  expect(storedSize()).not.toBe((await stat(file)).size)
 })
