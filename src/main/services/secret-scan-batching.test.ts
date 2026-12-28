@@ -171,28 +171,31 @@ describe('redacting custom patterns', () => {
     expect(statuses()).toEqual(['redacted'])
   })
 
-  it.each(['all', 'one'] as const)(
-    'leaves the line and finding alone when redacting would break the JSON (%s)',
-    async (mode) => {
-      const file = join(dir, 'a.jsonl')
-      const before = JSON.stringify({ text: 'zz-123', timestamp: '2026-01-01' })
-      await writeFile(file, before)
+  it.each(['a.jsonl', 'chat.json'])(
+    'stops a greedy pattern at the end of its value in %s',
+    async (name) => {
+      const file = join(dir, name)
+      const data = { text: 'zz-123', timestamp: '2026-01-01' }
+      await writeFile(file, JSON.stringify(data, null, name === 'chat.json' ? 2 : 0))
       custom('zz-.*')
       await secretScanService.scanFile(file, state)
-      await redact[mode]()
-      expect(await readFile(file, 'utf-8')).toBe(before)
-      expect(statuses()).toEqual(['found'])
+      expect(await secretScanService.redactFindings()).toBe(1)
+      expect(JSON.parse(await readFile(file, 'utf-8'))).toEqual({
+        ...data,
+        text: '[MY "$&" KEY]'
+      })
     }
   )
 
-  it('leaves a multi-line JSON file valid', async () => {
-    const file = join(dir, 'chat.json')
-    const before = JSON.stringify({ text: 'zz-123', next: 1 }, null, 2)
+  it.each(['all', 'one'] as const)('leaves a match outside any text alone (%s)', async (mode) => {
+    const file = join(dir, 'a.jsonl')
+    const before = JSON.stringify({ count: 12345 })
     await writeFile(file, before)
-    custom('zz-.*')
+    custom('12345')
     await secretScanService.scanFile(file, state)
-    expect(await secretScanService.redactFindings()).toBe(0)
+    await redact[mode]()
     expect(await readFile(file, 'utf-8')).toBe(before)
+    expect(statuses()).toEqual(['found'])
   })
 
   it('redacts what it can and scans the file again for the rest', async () => {
@@ -218,26 +221,6 @@ describe('redacting custom patterns', () => {
     const { text } = JSON.parse(await readFile(file, 'utf-8'))
     expect(text).toMatch(/^\[.*\] end$/)
     expect(text).not.toMatch(/12345|AKIA/)
-  })
-
-  it('skips only the custom pattern that breaks a multi-line JSON file', async () => {
-    const file = join(dir, 'chat.json')
-    await writeFile(file, JSON.stringify({ a: 'acme-1', b: 'zz-1', c: 'acme-2' }, null, 2))
-    const patterns = ['acme-[0-9]+', 'zz-.*'].map((source, i) => ({
-      id: `p${i}`,
-      label: 'P',
-      source,
-      flags: '',
-      severity: 'high',
-      redactLabel: 'P',
-      enabled: true
-    }))
-    vi.mocked(secretScanService.getCustomPatterns).mockReturnValue(
-      patterns as ReturnType<typeof secretScanService.getCustomPatterns>
-    )
-    await secretScanService.scanFile(file, state)
-    expect(await secretScanService.redactFindings()).toBe(2)
-    expect(JSON.parse(await readFile(file, 'utf-8'))).toEqual({ a: '[P]', b: 'zz-1', c: '[P]' })
   })
 
   it('does not hang on a pattern that can match nothing', async () => {
@@ -375,4 +358,95 @@ it('says so when a scan moved the finding the user clicked', async () => {
   const scan = secretScanService.scanFile(file, state)
   await expect(secretScanService.redactFinding(id)).rejects.toThrow('has changed')
   await scan
+})
+
+it.each([0, 2])('never damages the JSON around a secret (indent %i)', async (indent) => {
+  const file = join(dir, indent ? 'chat.json' : 'a.jsonl')
+  const secret = 'abcdefghijklmnopqrst1234'
+  const url = 'postgres://user:hunter2hunter2@db.example.com:5432/app'
+  const rows = [
+    `API_KEY=${secret}`,
+    `say "API_KEY=${secret}"`,
+    `C:\\dir\nAPI_KEY=${secret}\nnext`,
+    `DATABASE_URL=${url}`,
+    `see '${url}' and "${url}"`,
+    `password="${secret}"`
+  ].map((text, i) => ({ text, password: secret, api_key: secret, timestamp: `2026-01-0${i + 1}` }))
+  const write = indent
+    ? JSON.stringify(rows, null, 2)
+    : rows.map((r) => JSON.stringify(r)).join('\n')
+  await writeFile(file, write)
+  expect(await secretScanService.scanFile(file, state)).toBeGreaterThan(5)
+  await secretScanService.redactFindings()
+  const text = await readFile(file, 'utf-8')
+  const after = indent ? JSON.parse(text) : text.split('\n').map((line) => JSON.parse(line))
+  expect(after.map((row: { timestamp: string }) => row.timestamp)).toEqual(
+    rows.map((r) => r.timestamp)
+  )
+  expect(after.map((row: object) => Object.keys(row))).toEqual(rows.map((r) => Object.keys(r)))
+  expect(text).not.toContain('hunter2')
+  expect(after[0].text).not.toContain(secret)
+})
+
+it('removes the whole of a larger secret that contains the one clicked', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, JSON.stringify({ text: `${KEY}-rest-of-a-larger-secret` }))
+  vi.mocked(secretScanService.getCustomPatterns).mockReturnValue([
+    {
+      id: 'big',
+      label: 'Big',
+      source: 'AKIA[A-Za-z0-9-]+',
+      flags: '',
+      severity: 'high',
+      redactLabel: 'BIG',
+      enabled: true
+    }
+  ] as ReturnType<typeof secretScanService.getCustomPatterns>)
+  await scanWithRealState(file)
+  const rows = db.select().from(secretFindings).all()
+  await secretScanService.redactFinding(
+    rows.find((row) => !row.secretType.startsWith('custom'))!.id
+  )
+  expect(JSON.parse(await readFile(file, 'utf-8')).text).toMatch(/^\[[^\]]*\]$/)
+  expect(
+    db
+      .select()
+      .from(secretFindings)
+      .all()
+      .some((row) => row.status === 'found')
+  ).toBe(false)
+})
+
+it('leaves other secrets on the line for their own click', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, JSON.stringify({ a: KEY, b: GITHUB }))
+  await secretScanService.scanFile(file, state)
+  const aws = db
+    .select()
+    .from(secretFindings)
+    .all()
+    .find((row) => /aws/.test(row.secretType))!
+  await secretScanService.redactFinding(aws.id)
+  const after = JSON.parse(await readFile(file, 'utf-8'))
+  expect(after.a).not.toContain(KEY)
+  expect(after.b).toBe(GITHUB)
+})
+
+it('removes a private key along with its header', async () => {
+  const file = join(dir, 'a.jsonl')
+  const pem = `-----BEGIN RSA PRIVATE KEY-----\nDEK-Info: x\n${'MIIEabc123'.repeat(20)}\n-----END RSA PRIVATE KEY-----`
+  await writeFile(file, JSON.stringify({ text: `before\n${pem}\nafter`, caf: '\u00e9' }))
+  await secretScanService.scanFile(file, state)
+  await secretScanService.redactFindings()
+  const { text } = JSON.parse(await readFile(file, 'utf-8'))
+  expect(text).toMatch(/^before\n\[.*\]\nafter$/)
+})
+
+it('treats a double-click as one request', async () => {
+  const file = join(dir, 'a.jsonl')
+  await writeFile(file, `${KEY}\n${KEY}`)
+  await secretScanService.scanFile(file, state)
+  const { id } = db.select().from(secretFindings).get()!
+  await Promise.all([secretScanService.redactFinding(id), secretScanService.redactFinding(id)])
+  expect(await readFile(file, 'utf-8')).toMatch(/^\[.*\]\n/)
 })

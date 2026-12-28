@@ -490,7 +490,8 @@ const PATTERN_DEFS: PatternDef[] = [
   {
     id: 'private-key',
     label: 'Private Key',
-    source: '-----BEGIN\\s+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----',
+    source:
+      '-----BEGIN\\s+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----(?:[^-]*(?:-(?!----)[^-]*)*-----END [A-Z ]*PRIVATE KEY-----)?',
     flags: '',
     severity: 'critical',
     redactLabel: 'REDACTED-private-key'
@@ -623,111 +624,146 @@ function isJson(text: string): boolean {
 
 type FindingRow = typeof secretFindings.$inferSelect
 
-type Match = { start: number; end: number; label: string }
+type Range = { start: number; end: number; label: string }
+type JsonString = { start: number; end: number; isKey: boolean }
 
-function matchesOn(line: string, pattern: PatternDef): Match[] {
-  const label = `[${JSON.stringify(pattern.redactLabel || pattern.label).slice(1, -1)}]`
-  return [...line.matchAll(makeGlobalRegex(pattern))].flatMap((match) =>
-    match[0] ? { start: match.index, end: match.index + match[0].length, label } : []
-  )
+/** Contents of the JSON strings on a line, without their quotes. JSON strings never span lines. */
+function jsonStrings(line: string): JsonString[] {
+  const strings: JsonString[] = []
+  let open = line.indexOf('"')
+  while (open !== -1) {
+    let close = open + 1
+    while (close < line.length && line[close] !== '"') close += line[close] === '\\' ? 2 : 1
+    if (close >= line.length) break
+    let next = close + 1
+    while (line[next] === ' ') next++
+    strings.push({ start: open + 1, end: close, isKey: line[next] === ':' })
+    open = line.indexOf('"', close + 1)
+  }
+  return strings
 }
 
-/** Replace every match, treating overlapping ones as one so no part of either is left behind. */
-function replaceMatches(line: string, matches: Match[]): string {
-  let out = ''
-  let end = 0
-  for (const match of [...matches].sort((a, b) => a.start - b.start || b.end - a.end)) {
-    if (match.start >= end) out += line.slice(end, match.start) + match.label
-    end = Math.max(end, match.end)
+/** The JSON escape (such as \\n or \\u00e9) that `at` falls inside, or null between characters. */
+function escapeAround(line: string, at: number): { start: number; end: number } | null {
+  const escapes = (slash: number): boolean => {
+    let run = 0
+    while (line[slash - run] === '\\') run++
+    return run % 2 === 1
   }
-  return out + line.slice(end)
-}
-
-type PatternFinder = (id: string) => PatternDef | undefined
-const isCustomType = (type: string): boolean => type.startsWith('custom:')
-
-/** Replace the findings' secrets on their own lines (F03); lists the "line:type" pairs replaced. */
-function replaceFindings(
-  content: string,
-  findings: FindingRow[],
-  findPattern: PatternFinder
-): { content: string; done: Set<string> } {
-  const lines = content.split('\n')
-  const typesByLine = new Map<number, Set<string>>()
-  for (const finding of findings) {
-    const types = typesByLine.get(finding.lineNumber) ?? new Set()
-    typesByLine.set(finding.lineNumber, types.add(finding.secretType))
+  if (escapes(at - 1)) return { start: at - 1, end: at + (line[at] === 'u' ? 5 : 1) }
+  for (let u = at - 1; u >= at - 4; u--) {
+    if (line[u] === 'u' && escapes(u - 1)) return { start: u - 1, end: u + 5 }
   }
-
-  const done = new Set<string>()
-  for (const [lineNumber, types] of typesByLine) {
-    const line = lines[lineNumber - 1]
-    if (line === undefined) continue
-    const found = [...types].flatMap((type) => {
-      const pattern = findPattern(type)
-      const matches = pattern ? matchesOn(line, pattern) : []
-      return pattern && matches.length ? [{ type, pattern, matches }] : []
-    })
-    const builtIn = found.filter(({ type }) => !isCustomType(type))
-
-    // Custom patterns go first, on the original text, together with any built-in match they touch;
-    // replacing one before the other could leave part of a secret behind.
-    let ranges: Match[] = []
-    for (const { type, matches } of found) {
-      if (!isCustomType(type)) continue
-      const touching = builtIn
-        .flatMap((other) => other.matches)
-        .filter((other) => matches.some((m) => m.start < other.end && other.start < m.end))
-      const next = [...ranges, ...matches, ...touching]
-      if (isJson(line) && !isJson(replaceMatches(line, next))) continue
-      ranges = next
-      done.add(`${lineNumber}:${type}`)
-    }
-
-    // Built-in patterns run one after another: some also match a closing quote, which stays only
-    // because a more specific pattern has replaced the secret before them.
-    let redacted = replaceMatches(line, ranges)
-    for (const { type, pattern } of builtIn) {
-      redacted = redacted.replace(makeGlobalRegex(pattern), `[${pattern.redactLabel}]`)
-      done.add(`${lineNumber}:${type}`)
-    }
-    lines[lineNumber - 1] = redacted
-  }
-  return { content: lines.join('\n'), done }
+  return null
 }
 
 /**
- * Redact the findings and return those whose secrets are gone. Custom patterns must leave valid
- * JSON valid: tracked time is read from these files.
+ * Where a pattern's secrets are on a line. In JSON a match is cut to the first value it touches, so
+ * quotes, keys and later fields such as the timestamp always survive.
+ */
+function secretRanges(line: string, pattern: PatternDef, strings: JsonString[] | null): Range[] {
+  const label = `[${JSON.stringify(pattern.redactLabel || pattern.label).slice(1, -1)}]`
+  return [...line.matchAll(makeGlobalRegex(pattern))].flatMap((match) => {
+    if (!match[0]) return []
+    let start = match.index
+    let end = start + match[0].length
+    if (strings) {
+      const touched = strings.filter((text) => text.start < end && start < text.end)
+      const text = touched.find((candidate) => !candidate.isKey) ?? touched[0]
+      if (!text) return []
+      start = Math.max(start, text.start)
+      end = Math.min(end, text.end)
+      // Never split an escape.
+      start = escapeAround(line, start)?.start ?? start
+      end = escapeAround(line, end)?.end ?? end
+    }
+    return [{ start, end, label }]
+  })
+}
+
+/** Join overlapping ranges, so no part of either secret is left behind. */
+function mergeRanges(ranges: Range[]): Range[] {
+  const merged: Range[] = []
+  for (const range of [...ranges].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const last = merged[merged.length - 1]
+    if (last && range.start < last.end) last.end = Math.max(last.end, range.end)
+    else merged.push({ ...range })
+  }
+  return merged
+}
+
+/**
+ * Replace the findings' secrets on their own lines (F03), along with any `others` they overlap:
+ * those are the same secret found by another pattern. Returns every finding whose secret is gone.
+ * Never turns readable JSON into unreadable JSON: tracked time is read from these files.
  */
 function redactContent(
   content: string,
   findings: FindingRow[],
-  findPattern: PatternFinder
+  others: FindingRow[],
+  findPattern: (id: string) => PatternDef | undefined
 ): { content: string; redacted: FindingRow[] } {
-  const apply = (rows: FindingRow[]): { content: string; redacted: FindingRow[] } => {
-    const result = replaceFindings(content, rows, findPattern)
-    return {
-      content: result.content,
-      redacted: rows.filter((f) => result.done.has(`${f.lineNumber}:${f.secretType}`))
+  const lines = content.split('\n')
+  const wholeJson = lines.length > 1 && isJson(content)
+  const group = (rows: FindingRow[]): Map<number, Map<string, FindingRow[]>> => {
+    const byLine = new Map<number, Map<string, FindingRow[]>>()
+    for (const row of rows) {
+      const byType = byLine.get(row.lineNumber) ?? new Map<string, FindingRow[]>()
+      byLine.set(row.lineNumber, byType)
+      byType.set(row.secretType, [...(byType.get(row.secretType) ?? []), row])
     }
+    return byLine
   }
-  const all = apply(findings)
-  const customTypes = new Set(findings.map((f) => f.secretType).filter(isCustomType))
-  // Lines of a multi-line JSON file aren't JSON on their own, so check the file as a whole.
-  if (!customTypes.size || !isJson(content) || isJson(all.content)) return all
+  const othersByLine = group(others)
+  const redacted: FindingRow[] = []
 
-  // Leave out only the custom patterns that break it.
-  const safe = new Set(
-    [...customTypes].filter((type) =>
-      isJson(apply(findings.filter((f) => f.secretType === type)).content)
-    )
-  )
-  const builtInOnly = findings.filter((f) => !isCustomType(f.secretType))
-  const partial = apply(
-    findings.filter((f) => !isCustomType(f.secretType) || safe.has(f.secretType))
-  )
-  return isJson(partial.content) ? partial : apply(builtInOnly)
+  for (const [lineNumber, byType] of group(findings)) {
+    const line = lines[lineNumber - 1]
+    if (line === undefined) continue
+    const lineIsJson = isJson(line)
+    const strings = wholeJson || lineIsJson ? jsonStrings(line) : null
+    const rangesOf = (type: string): Range[] => {
+      const pattern = findPattern(type)
+      return pattern ? secretRanges(line, pattern, strings) : []
+    }
+
+    const wanted: Range[] = []
+    const rows: FindingRow[] = []
+    for (const [type, typeRows] of byType) {
+      const ranges = rangesOf(type)
+      wanted.push(...ranges)
+      if (ranges.length) rows.push(...typeRows)
+    }
+    let merged = mergeRanges(wanted)
+    const waiting = [...(othersByLine.get(lineNumber) ?? [])].map(([type, typeRows]) => ({
+      typeRows,
+      ranges: rangesOf(type)
+    }))
+    for (;;) {
+      const i = waiting.findIndex(({ ranges }) =>
+        ranges.some((r) => merged.some((m) => m.start < r.end && r.start < m.end))
+      )
+      if (i < 0) break
+      const [{ typeRows, ranges }] = waiting.splice(i, 1)
+      merged = mergeRanges([...merged, ...ranges])
+      rows.push(...typeRows)
+    }
+    let result = ''
+    let end = 0
+    for (const range of merged) {
+      result += line.slice(end, range.start) + range.label
+      end = range.end
+    }
+    result += line.slice(end)
+    if (!merged.length || (lineIsJson && !isJson(result))) continue
+
+    lines[lineNumber - 1] = result
+    redacted.push(...rows)
+  }
+
+  const result = lines.join('\n')
+  if (wholeJson && !isJson(result)) throw new Error('Redacting would make the file unreadable')
+  return { content: result, redacted }
 }
 
 /** Safe preview — length hint only, no actual secret content */
@@ -871,6 +907,7 @@ export const secretScanService = {
   _isScanning: false,
   _activeScanPromise: null as Promise<SecretScanResult> | null,
   _fileWork: Promise.resolve() as Promise<unknown>,
+  _redactingIds: new Map<number, Promise<void>>(),
 
   /** F06: Scanning a file and redacting must not overlap, or one saves over the other's results. */
   _exclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -1031,7 +1068,8 @@ export const secretScanService = {
     // Get scan mode
     const mode = (settingsService.getSetting('secret_scan_mode') || 'monitor') as SecretScanMode
 
-    if (mode === 'auto-clean' && result.newFindings > 0) {
+    // Also retries findings an earlier scan could not redact, such as in a file that was in use.
+    if (mode === 'auto-clean') {
       const redactedCount = await this.redactFindings()
       result.redacted = redactedCount
     }
@@ -1221,30 +1259,16 @@ export const secretScanService = {
     const db = getDb()
     const before = await stat(filePath)
     const content = await readFile(filePath, 'utf-8')
-    const findPattern = this._patternFinder()
-    const result = redactContent(content, findings, findPattern)
-    if (result.redacted.length === 0) return 0
-
-    // The same secret is often found by several patterns; replacing it settles those rows too.
     const ids = new Set(findings.map((f) => f.id))
-    const changedLines = new Set(result.redacted.map((f) => f.lineNumber))
     const others = db
       .select()
       .from(secretFindings)
       .where(and(eq(secretFindings.sourceFile, filePath), eq(secretFindings.status, 'found')))
       .all()
-      .filter((f) => !ids.has(f.id) && changedLines.has(f.lineNumber))
-    const oldLines = others.length ? content.split('\n') : []
-    const newLines = others.length ? result.content.split('\n') : []
-    const matches = (f: FindingRow, lines: string[]): boolean => {
-      const pattern = findPattern(f.secretType)
-      return !!pattern && matchesOn(lines[f.lineNumber - 1] ?? '', pattern).length > 0
-    }
-    const settled = others.filter((f) => matches(f, oldLines) && !matches(f, newLines))
-    // A custom match can lose only part of its secret, so let a new scan decide about those.
-    const settledBuiltIn = settled.filter((f) => !isCustomType(f.secretType))
-    const complete =
-      result.redacted.length === findings.length && settledBuiltIn.length === settled.length
+      .filter((f) => !ids.has(f.id))
+    const result = redactContent(content, findings, others, this._patternFinder())
+    if (result.redacted.length === 0) return 0
+    const redactedCount = result.redacted.filter((f) => ids.has(f.id)).length
 
     // Atomic write
     const tmpPath = `${filePath}.tmp`
@@ -1260,14 +1284,14 @@ export const secretScanService = {
     const now = new Date().toISOString()
     const after = await stat(filePath)
     db.transaction((tx) => {
-      for (const finding of [...result.redacted, ...settledBuiltIn]) {
+      for (const finding of result.redacted) {
         tx.update(secretFindings)
           .set({ status: 'redacted', redactedAt: now })
           .where(eq(secretFindings.id, finding.id))
           .run()
       }
       // Leftovers, or text added since the last scan, need the file scanned again.
-      if (!complete) return
+      if (redactedCount < findings.length) return
       tx.update(secretScanState)
         .set({
           lastModifiedAt: after.mtime.toISOString(),
@@ -1283,7 +1307,7 @@ export const secretScanService = {
         )
         .run()
     })
-    return result.redacted.length
+    return redactedCount
   },
 
   /** Collapse all redacted findings into deduplicated rows grouped by secretType only */
@@ -1394,7 +1418,16 @@ export const secretScanService = {
   },
 
   /** Redact a single finding in-place (F04: updates all same-type findings on same line) */
-  async redactFinding(id: number): Promise<void> {
+  redactFinding(id: number): Promise<void> {
+    // A double-click joins the first request.
+    const active = this._redactingIds.get(id)
+    if (active) return active
+    const run = this._redactFindingInner(id).finally(() => this._redactingIds.delete(id))
+    this._redactingIds.set(id, run)
+    return run
+  },
+
+  async _redactFindingInner(id: number): Promise<void> {
     if (!Number.isFinite(id) || id < 1) return
     const db = getDb()
     // Read it before waiting: a scan ahead in line gives the same secret a new id.
