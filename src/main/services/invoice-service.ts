@@ -30,12 +30,14 @@ import { recordProviderObservation } from './folder-sync-invoice-records'
 import { retainCustomerReference, scopedCustomerReference } from './invoice-provider-scope'
 import { assertSharedBillingReady } from './folder-sync-billing-guard'
 import { aiService } from './ai-service'
+import { writeAiMemo } from './invoice-memo'
 import { extractTicketId } from './ticket-id'
 import { draftDiscardRefusal, isStripeMissing } from './invoice-operation-resolution'
 import { providerOperationResolution } from './provider-operation-store'
 import { AppError } from '../../shared/types/ipc'
 import { clientAlias } from '../../shared/presentation-alias'
 import { computeBucketedHumanMinutes } from '../../shared/earnings'
+import type { TextSource } from '../../shared/types/text-source'
 import type {
   GeneratedLineItem,
   GenerateLineItemsResult,
@@ -336,6 +338,7 @@ export const invoiceService = {
 
       // Try AI description
       let description = ''
+      let descriptionSource: TextSource = 'basic'
       try {
         const result = await aiService.summarizeSessionGroup(
           sessionIds,
@@ -344,6 +347,7 @@ export const invoiceService = {
           aiPerLineCap
         )
         if (result && result.lines.length > 0) {
+          descriptionSource = result.source
           if (result.combinedTickets && result.combinedTickets.length > 0) {
             // Many-tickets mode: render the ticket list inline, then the summary
             const ticketsStr = result.combinedTickets.join(', ')
@@ -377,6 +381,7 @@ export const invoiceService = {
 
       // Fallback if AI unavailable or over cap (deterministic, always fits)
       if (!description) {
+        descriptionSource = 'basic'
         const count = sessionIds.length
         description = `${header} Development work (${count} session${count > 1 ? 's' : ''}, ${hours.toFixed(1)}h)`
       }
@@ -384,6 +389,7 @@ export const invoiceService = {
       lineItems.push({
         lineDate: group.dateKey,
         description,
+        descriptionSource,
         amountCents,
         durationMinutes: group.totalMinutes,
         sessionIds,
@@ -404,7 +410,7 @@ export const invoiceService = {
     // Stripe's invoice description field has no documented public limit; treat
     // 500 as the safe budget (matches their 500-char cap on line item
     // descriptions and metadata values). The TOTAL HOURS footer is appended
-    // after generation as a guaranteed line — AI must stay within
+    // after generation as a guaranteed line, so the memo gets the rest
     // (500 − footer length). Period appears at the top of the memo body.
     const STRIPE_MEMO_LIMIT = 500
     const totalHoursFooter = `\n\nTOTAL HOURS: ${totalHours}`
@@ -413,64 +419,16 @@ export const invoiceService = {
     let memo: string | null = null
     const apiKey = credentialService.getApiKey()
     if (apiKey && lineItems.length > 1) {
-      const summaryContext = lineItems.map((li) => li.description).join('\n')
-      const buildPrompt = (charLimit: number): string =>
-        [
-          `Summarize the following invoice line items into a brief overall memo (2-3 sentences) for a client.`,
-          `HARD LIMIT: your entire response MUST be ${charLimit} characters or fewer. This is non-negotiable — anything longer breaks the invoice.`,
-          `This invoice covers ${periodLabel} for: ${uniqueProjects.join(', ')}.`,
-          allTickets.length > 0 ? `Tickets worked: ${allTickets.join(', ')}.` : '',
-          `CRITICAL: Only describe work that is explicitly mentioned in the line items below. Do NOT infer or invent work based on project names.`,
-          `Use business-friendly language but stay accurate to what was actually done. Do NOT list individual days.`,
-          `NEVER use "we" or "our" — this is a solo contractor. Omit the subject or use passive voice.`,
-          `Output plain text only — no markdown, no bullets, no asterisks, no formatting.`,
-          `Start the FIRST line with exactly: ${periodLabel}`,
-          `Then on the next line(s), summarize what was accomplished. Do NOT mention total hours — that's appended separately.`,
-          '',
-          'Line items:',
-          summaryContext
-        ]
-          .filter(Boolean)
-          .join('\n')
-
-      const callAi = async (charLimit: number): Promise<string | null> => {
-        const response = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01'
-          },
-          body: JSON.stringify({
-            model: 'claude-haiku-4-5-20251001',
-            max_tokens: 200,
-            messages: [{ role: 'user', content: buildPrompt(charLimit) }]
-          })
-        })
-        if (!response.ok) return null
-        const data = await response.json()
-        return data.content?.[0]?.type === 'text' ? (data.content[0].text?.trim() ?? null) : null
-      }
-
-      try {
-        let aiMemo = await callAi(memoBudget)
-        if (aiMemo && aiMemo.length > memoBudget) {
-          log.warn(
-            `AI memo over budget (${aiMemo.length} > ${memoBudget}), regenerating with tighter cap`
-          )
-          aiMemo = await callAi(Math.max(200, memoBudget - 80))
-        }
-        if (aiMemo && aiMemo.length <= memoBudget) {
-          memo = aiMemo
-        } else if (aiMemo) {
-          log.warn(
-            `AI memo still over budget after retry (${aiMemo.length} > ${memoBudget}); using fallback`
-          )
-        }
-      } catch (err) {
-        log.warn('AI invoice memo generation failed:', err)
-      }
+      memo = await writeAiMemo({
+        apiKey,
+        periodLabel,
+        projectNames: uniqueProjects,
+        tickets: allTickets,
+        lineDescriptions: lineItems.map((li) => li.description),
+        budget: memoBudget
+      })
     }
+    const memoSource: TextSource = memo ? 'ai' : 'basic'
 
     // Deterministic fallback — period at top, drop tickets that don't fit
     if (!memo) {
@@ -495,7 +453,7 @@ export const invoiceService = {
     // TOTAL HOURS is always appended last and never dropped
     memo = `${memo}${totalHoursFooter}`
 
-    return { lineItems, memo }
+    return { lineItems, memo, memoSource }
   },
 
   /**

@@ -1,3 +1,4 @@
+import type { TextSource } from './text-source'
 /** Info about a synced Stripe customer */
 export interface StripeCustomerInfo {
   stripeCustomerId: string
@@ -130,6 +131,7 @@ export interface GeneratedLineItem {
   lineDate: string
   /** Pre-formatted: "MM/DD/YY ProjectName: Description" */
   description: string
+  descriptionSource?: TextSource
   /** Computed from duration × billable rate */
   amountCents: number
   /** Total session minutes for this day */
@@ -147,6 +149,7 @@ export interface GenerateLineItemsResult {
   lineItems: GeneratedLineItem[]
   /** AI-generated summary memo for the invoice */
   memo: string | null
+  memoSource?: TextSource
 }
 
 /** Local invoice record (from DB, not Stripe) */

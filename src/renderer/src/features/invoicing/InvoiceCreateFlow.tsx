@@ -11,6 +11,7 @@ import {
   DialogTitle,
   DialogDescription
 } from '@/components/ui/dialog'
+import { TextSourceBadge } from '@/components/shared/TextSourceBadge'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { getDateRangeForPreset, resolveClientName, type DatePreset } from '@/lib/format'
 import { usePresentationMode } from '../settings/use-presentation-mode'
@@ -23,12 +24,15 @@ import {
 import { projectAlias } from '../../../../shared/presentation-alias'
 import { applyDateShift, isValidDateShift } from '../../../../shared/invoice-date-shift'
 import type { Client, Project } from '../../../../shared/types/client-project'
+import type { TextSource } from '../../../../shared/types/text-source'
 import type { GeneratedLineItem, InvoiceOverlap } from '../../../../shared/types/invoice'
 
 interface EditableLineItem {
   id: number
   lineDate: string
   description: string
+  /** Cleared once the user edits the text */
+  descriptionSource?: TextSource
   hours: string
   amount: string
   durationMinutes: number
@@ -124,6 +128,7 @@ export function InvoiceCreateFlow({
   const [endDate, setEndDate] = useState('')
   const [lineItems, setLineItems] = useState<EditableLineItem[]>([])
   const [memo, setMemo] = useState('')
+  const [memoSource, setMemoSource] = useState<TextSource>()
   const [shiftDates, setShiftDates] = useState(false)
   const [shiftDays, setShiftDays] = useState('7')
   const [shiftReason, setShiftReason] = useState('')
@@ -216,6 +221,7 @@ export function InvoiceCreateFlow({
       id: nextId++,
       lineDate: item.lineDate,
       description: item.description,
+      descriptionSource: item.descriptionSource,
       hours: (item.durationMinutes / 60).toFixed(2),
       amount: (item.amountCents / 100).toFixed(2),
       durationMinutes: item.durationMinutes,
@@ -224,6 +230,7 @@ export function InvoiceCreateFlow({
     }))
     setLineItems(items)
     if (generatedMemo) setMemo(generatedMemo)
+    setMemoSource(generatedMemo && 'memoSource' in result ? result.memoSource : undefined)
     toast.success(`Generated ${items.length} line item${items.length > 1 ? 's' : ''}`)
     return items
   }, [selectedClientId, selectedProjectId, startDate, endDate])
@@ -326,7 +333,11 @@ export function InvoiceCreateFlow({
               durationMinutes: !isNaN(hrs) ? Math.round(hrs * 60) : item.durationMinutes
             }
           }
-          return { ...item, [field]: value }
+          return {
+            ...item,
+            [field]: value,
+            ...(field === 'description' ? { descriptionSource: undefined } : {})
+          }
         })
       )
     },
@@ -677,12 +688,15 @@ export function InvoiceCreateFlow({
           <div className="space-y-2">
             {lineItems.map((item) => (
               <div key={item.id} className="flex items-start gap-3">
-                <textarea
-                  value={item.description}
-                  onChange={(e) => updateLineItem(item.id, 'description', e.target.value)}
-                  rows={3}
-                  className="flex-1 rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] resize-vertical"
-                />
+                <div className="flex-1">
+                  <textarea
+                    value={item.description}
+                    onChange={(e) => updateLineItem(item.id, 'description', e.target.value)}
+                    rows={3}
+                    className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] resize-vertical"
+                  />
+                  {item.descriptionSource && <TextSourceBadge source={item.descriptionSource} />}
+                </div>
                 <input
                   type="number"
                   min="0"
@@ -710,13 +724,17 @@ export function InvoiceCreateFlow({
           </div>
 
           <div className="mt-3">
-            <label className="mb-1 block text-[11px] font-semibold text-[var(--text-muted)]">
+            <label className="mb-1 flex items-center gap-2 text-[11px] font-semibold text-[var(--text-muted)]">
               Memo
+              {memoSource && <TextSourceBadge source={memoSource} />}
             </label>
             <textarea
               rows={3}
               value={memo}
-              onChange={(e) => setMemo(e.target.value)}
+              onChange={(e) => {
+                setMemo(e.target.value)
+                setMemoSource(undefined)
+              }}
               placeholder="Invoice memo (auto-generated with line items)"
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] resize-vertical"
             />

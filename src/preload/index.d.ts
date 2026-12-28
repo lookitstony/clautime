@@ -1,5 +1,6 @@
 import { ElectronAPI } from '@electron-toolkit/preload'
 import type { IpcResult } from '../shared/types/ipc'
+import type { SourcedText } from '../shared/types/text-source'
 import type {
   Session,
   SessionFilters,
@@ -73,9 +74,7 @@ interface WorkspaceApi {
 }
 
 interface SessionsApi {
-  getImportStatus(): Promise<
-    IpcResult<import('../shared/types/session').StartupImportStatus>
-  >
+  getImportStatus(): Promise<IpcResult<import('../shared/types/session').StartupImportStatus>>
   replaceSavedHistory(
     sourceFile: string,
     fingerprint: string,
@@ -143,7 +142,7 @@ interface AiApi {
       includeDailyBreakdown?: boolean
       brief?: boolean
     }
-  ): Promise<IpcResult<string | null>>
+  ): Promise<IpcResult<SourcedText | null>>
 }
 
 interface GitApi {
