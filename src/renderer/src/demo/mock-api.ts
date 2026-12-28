@@ -14,7 +14,8 @@ import type {
   TimeBreakdownDay,
   GapAnalysis,
   ModelUsageAggregate,
-  ModelUsageFilters
+  ModelUsageFilters,
+  StartupImportStatus
 } from '../../../shared/types/session'
 import type {
   Client,
@@ -338,6 +339,7 @@ function createLocalInvoice(
     periodEnd: req.periodEnd ?? null,
     testMode: true,
     createdAt,
+    dateShift: req.dateShift ? { ...req.dateShift, createdAt } : null,
     lineItems: req.lineItems.map((li, i) => ({
       id: i + 1,
       lineDate: req.lineMeta?.[i]?.lineDate ?? null,
@@ -593,6 +595,8 @@ export const mockApi = {
   },
 
   sessions: {
+    getImportStatus: () =>
+      ok<StartupImportStatus>({ state: 'ready', finishedAt: new Date(0).toISOString() }),
     scan: () => ok(emptyScan),
     reset: () => ok(undefined),
     rebuild: () => ok(emptyScan),

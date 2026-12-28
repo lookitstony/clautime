@@ -58,6 +58,12 @@ export interface PromptTiming {
 }
 
 /** Result of a scan operation */
+/** The import that runs when the app opens; until it is ready, any hours shown may be partial. */
+export interface StartupImportStatus {
+  state: 'importing' | 'ready' | 'failed'
+  finishedAt: string | null
+}
+
 export interface ScanResult {
   newSessions: number
   updatedFiles: number

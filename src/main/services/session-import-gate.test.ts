@@ -1,0 +1,41 @@
+// @vitest-environment node
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({
+  session: { _scanInProgress: false, scanSessions: vi.fn() },
+  attributeSessions: vi.fn()
+}))
+vi.mock('./session-service', () => ({ sessionService: mocks.session }))
+vi.mock('./client-project-service', () => ({
+  clientProjectService: { attributeSessions: mocks.attributeSessions }
+}))
+import { importSessionsBeforeBilling } from './session-import-gate'
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.resetAllMocks()
+  mocks.session._scanInProgress = false
+})
+afterEach(() => vi.useRealTimers())
+
+it('stays blocked while an import runs, then imports the rest and attributes it', async () => {
+  mocks.session._scanInProgress = true
+  const done = vi.fn()
+  const gate = importSessionsBeforeBilling().then(done)
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(done).not.toHaveBeenCalled()
+  expect(mocks.session.scanSessions).not.toHaveBeenCalled()
+
+  mocks.session._scanInProgress = false
+  await vi.advanceTimersByTimeAsync(100)
+  await gate
+  expect(mocks.session.scanSessions).toHaveBeenCalledExactlyOnceWith()
+  expect(mocks.attributeSessions.mock.invocationCallOrder[0]).toBeGreaterThan(
+    mocks.session.scanSessions.mock.invocationCallOrder[0]
+  )
+})
+
+it('refuses to continue when the import fails', async () => {
+  mocks.session.scanSessions.mockRejectedValue(new Error('scan failed'))
+  await expect(importSessionsBeforeBilling()).rejects.toThrow('scan failed')
+})

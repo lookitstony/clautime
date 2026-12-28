@@ -60,6 +60,7 @@ const api = {
     getAll: (): Promise<IpcResult<Record<string, string>>> => ipcRenderer.invoke('settings:getAll')
   },
   sessions: {
+    getImportStatus: () => ipcRenderer.invoke('session:getImportStatus'),
     replaceSavedHistory: (
       sourceFile: string,
       fingerprint: string,

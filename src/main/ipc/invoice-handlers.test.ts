@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { clients } from '../db/schema/clients'
 import { projects } from '../db/schema/projects'
 import { sessions } from '../db/schema/sessions'
-import { invoices } from '../db/schema/invoices'
+import { invoices, invoiceDateShifts } from '../db/schema/invoices'
 import { manualTimeEntries } from '../db/schema/manual-time-entries'
 import { sessionBillingRefs } from '../db/schema/session-history'
 import { providerOperations, providerOperationResolutions } from '../db/schema/provider-operations'
@@ -45,7 +45,15 @@ vi.mock('../services/stripe-service', () => ({
 }))
 const saveInvoice = vi.fn()
 vi.mock('../services/invoice-service', () => ({
-  invoiceService: { saveInvoice: (...args: unknown[]) => saveInvoice(...args) }
+  invoiceService: {
+    saveInvoice: (...args: unknown[]) => saveInvoice(...args),
+    generateLineItems: (...args: unknown[]) => generateLineItems(...args)
+  }
+}))
+const generateLineItems = vi.fn()
+const importSessionsBeforeBilling = vi.fn()
+vi.mock('../services/session-import-gate', () => ({
+  importSessionsBeforeBilling: () => importSessionsBeforeBilling()
 }))
 
 const { registerInvoiceHandlers, persistDraft } = await import('./invoice-handlers')
@@ -302,4 +310,48 @@ it('never re-saves a draft discarded while its save was in flight', () => {
   )
   expect(saveInvoice).not.toHaveBeenCalled()
   expect(db.select().from(sessionBillingRefs).all()).toEqual([])
+})
+
+it('generates line items only after the session import finishes, and never after it fails', async () => {
+  const period = { clientId: 7, startDate: '2026-09-01', endDate: '2026-09-30' }
+  generateLineItems.mockReset().mockResolvedValue({ lineItems: [], memo: null })
+  let finishImport!: () => void
+  importSessionsBeforeBilling.mockReturnValueOnce(
+    new Promise<void>((resolve) => (finishImport = resolve))
+  )
+  const result = invoke('invoice:generateLineItems', period)
+  await new Promise((resolve) => setTimeout(resolve))
+  expect(generateLineItems).not.toHaveBeenCalled()
+  finishImport()
+  expect(await result).toMatchObject({ success: true })
+  expect(generateLineItems).toHaveBeenCalledTimes(1)
+
+  importSessionsBeforeBilling.mockRejectedValueOnce(new Error('scan failed'))
+  expect(await invoke('invoice:generateLineItems', period)).toMatchObject({ success: false })
+  expect(generateLineItems).toHaveBeenCalledTimes(1)
+})
+
+it('logs a date shift and its private reason before Stripe is called, once per draft', async () => {
+  const dateShift = { days: 7, reason: ' Submitted late ', disclosed: true }
+  const operationId = randomUUID()
+  expect(
+    await invoke('invoice:createDraftInvoice', {
+      ...request,
+      operationId,
+      dateShift: { ...dateShift, reason: ' ' }
+    })
+  ).toMatchObject({ success: false, error: { code: 'INVALID_DATE_SHIFT' } })
+  expect(createDraftInvoice).not.toHaveBeenCalled()
+
+  const logged = (): unknown[] => db.select().from(invoiceDateShifts).all()
+  createDraftInvoice.mockImplementationOnce(async () => {
+    expect(logged()).toHaveLength(1)
+    throw new Error('offline')
+  })
+  await invoke('invoice:createDraftInvoice', { ...request, operationId, dateShift })
+  saveInvoice.mockReturnValue(41)
+  await invoke('invoice:createDraftInvoice', { ...request, operationId, dateShift })
+  expect(logged()).toEqual([
+    expect.objectContaining({ operationId, days: 7, reason: 'Submitted late', disclosed: true })
+  ])
 })

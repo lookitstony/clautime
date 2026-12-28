@@ -1,7 +1,12 @@
 import { eq, and, desc, ne, lte, gte, or, inArray } from 'drizzle-orm'
 import log from 'electron-log/main.js'
 import { getDb } from '../db'
-import { invoices, invoiceLineItems, clientProviderReferences } from '../db/schema/invoices'
+import {
+  invoices,
+  invoiceLineItems,
+  invoiceDateShifts,
+  clientProviderReferences
+} from '../db/schema/invoices'
 import { sessions } from '../db/schema/sessions'
 import { activeSessionCondition } from '../db/schema/session-deletions'
 import { billingRange, unbilledSessions, retainInvoiceBillingRefs } from './session-billing'
@@ -539,6 +544,14 @@ export const invoiceService = {
       clientRows.map((c) => [c.id, presentationMode ? c.stageName || clientAlias(c.id) : c.name])
     )
 
+    const dateShifts = new Map(
+      db
+        .select()
+        .from(invoiceDateShifts)
+        .all()
+        .map((shift) => [shift.operationId, shift])
+    )
+
     return rows.map((row) => ({
       id: row.id,
       clientId: row.clientId,
@@ -556,7 +569,8 @@ export const invoiceService = {
       periodStart: row.periodStart,
       periodEnd: row.periodEnd,
       testMode: !!row.testMode,
-      createdAt: row.createdAt
+      createdAt: row.createdAt,
+      dateShift: (row.operationId && dateShifts.get(row.operationId)) || null
     }))
   },
 
@@ -601,6 +615,13 @@ export const invoiceService = {
       testMode: !!row.testMode,
       createdAt: row.createdAt,
       discardable: this.isDiscardable(row),
+      dateShift: row.operationId
+        ? (db
+            .select()
+            .from(invoiceDateShifts)
+            .where(eq(invoiceDateShifts.operationId, row.operationId))
+            .get() ?? null)
+        : null,
       lineItems: items.map((item) => ({
         id: item.id,
         lineDate: item.lineDate,

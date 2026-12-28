@@ -7,7 +7,7 @@ import { eq } from 'drizzle-orm'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { clients } from '../db/schema/clients'
-import { invoices } from '../db/schema/invoices'
+import { invoices, invoiceDateShifts } from '../db/schema/invoices'
 import {
   providerOperations,
   providerOperationSteps,
@@ -210,4 +210,18 @@ it('marks an overlapping ClauTime draft as discardable', () => {
   expect(invoiceService.checkOverlap(1, '2026-10-12', '2026-10-18')).toMatchObject([
     { stripeInvoiceId: 'in_draft', discardable: true }
   ])
+})
+
+it('shows a date shift and its reason in the list and the invoice, only where one was made', () => {
+  const shifted = savedDraft('in_shifted')
+  const plain = savedDraft('in_plain')
+  db.insert(invoiceDateShifts)
+    .values({ operationId: shifted.operationId, days: 7, reason: 'Sent late', disclosed: true })
+    .run()
+  const shift = expect.objectContaining({ days: 7, reason: 'Sent late', disclosed: true })
+  const listed = new Map(invoiceService.getAll().map((invoice) => [invoice.id, invoice.dateShift]))
+  expect(listed.get(shifted.localId)).toEqual(shift)
+  expect(listed.get(plain.localId)).toBeNull()
+  expect(invoiceService.getById(shifted.localId)?.dateShift).toEqual(shift)
+  expect(invoiceService.getById(plain.localId)?.dateShift).toBeNull()
 })

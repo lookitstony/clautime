@@ -47,6 +47,7 @@ import {
   calendarDayRange
 } from '../../../../shared/reporting-calendar'
 import { useGenerateReport } from './use-reports'
+import { useImportStatus } from '@/features/sessions/use-import-status'
 import { computeHumanMinutes } from '../../../../shared/earnings'
 import type {
   ReportFormat,
@@ -1681,6 +1682,7 @@ export function ReportsPage(): React.JSX.Element {
   const { data: allProjects } = useProjects()
   const presentationMode = usePresentationMode()
   const generateMutation = useGenerateReport()
+  const importStatus = useImportStatus()
 
   const { data: settingsData } = useQuery({
     queryKey: ['settings', 'all'],
@@ -1779,10 +1781,31 @@ export function ReportsPage(): React.JSX.Element {
     return buildReportFilename(report, clients ?? undefined, allProjects ?? undefined)
   }, [report, clients, allProjects])
 
+  // Stays on a report made before loading finished, even after the data is ready.
+  const reportMayBeIncomplete =
+    report && (!importStatus.finishedAt || report.generatedAt < importStatus.finishedAt)
   const isEmpty = report && (!report.summary || report.summary.totalSessions === 0)
 
   return (
     <div className="flex h-full flex-col">
+      {reportMayBeIncomplete && (
+        <div
+          role="alert"
+          className="flex items-center gap-3 border-b border-[var(--surface-border)] px-4 py-2 text-[12px] text-amber-400"
+        >
+          This report was made before all session data loaded, so hours may be missing.
+          {importStatus.state === 'ready' && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleGenerate}
+              disabled={generateMutation.isPending}
+            >
+              Generate again
+            </Button>
+          )}
+        </div>
+      )}
       {/* Filter bar */}
       <div className="border-b border-[var(--surface-border)]">
         <div className="flex flex-wrap items-center gap-2 px-4 py-3">

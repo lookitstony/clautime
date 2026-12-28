@@ -8,9 +8,12 @@ import {
   ArrowUp,
   ArrowDown,
   ChevronLeft,
-  ChevronRight
+  ChevronRight,
+  CalendarClock
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { formatPeriod } from '../../../../shared/invoice-date-shift'
 import {
   Select,
   SelectContent,
@@ -441,8 +444,35 @@ export function InvoiceListView({
                     <td className="px-4 py-2.5 text-[var(--text-primary)]">{inv.clientName}</td>
                     <td className="px-4 py-2.5 text-[var(--text-secondary)]">
                       {inv.periodStart && inv.periodEnd
-                        ? `${new Date(inv.periodStart).toLocaleDateString()} – ${new Date(inv.periodEnd).toLocaleDateString()}`
+                        ? `${new Date(inv.periodStart.slice(0, 10) + 'T00:00:00').toLocaleDateString()} – ${new Date(inv.periodEnd.slice(0, 10) + 'T00:00:00').toLocaleDateString()}`
                         : '—'}
+                      {inv.dateShift && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="ml-2 inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-400">
+                              <CalendarClock className="h-3 w-3" />
+                              {inv.dateShift.days > 0 ? '+' : ''}
+                              {inv.dateShift.days}d
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent className="max-w-xs">
+                            {inv.periodStart && inv.periodEnd && (
+                              <>
+                                <p>Worked: {formatPeriod(inv.periodStart, inv.periodEnd)}</p>
+                                <p>
+                                  On invoice:{' '}
+                                  {formatPeriod(
+                                    inv.periodStart,
+                                    inv.periodEnd,
+                                    inv.dateShift.days
+                                  )}
+                                </p>
+                              </>
+                            )}
+                            <p>Reason: {inv.dateShift.reason}</p>
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-right text-[var(--text-primary)]">
                       ${(inv.amountDueCents / 100).toFixed(2)}

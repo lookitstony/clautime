@@ -7,6 +7,11 @@ import { settingsService } from './settings-service'
 import { sessionService } from './session-service'
 import { clientProjectService } from './client-project-service'
 import { gitService } from './git-service'
+import {
+  getStartupImportStatus,
+  setStartupImportFinished,
+  waitForRunningScan
+} from './session-import-gate'
 import { getClaudeConfigDirs } from './discovery-service'
 import { decodeProjectPath, encodeProjectPath } from './session-detector'
 import { getCodexSessionsDir, readCodexSessionMeta } from '../parsers/codex-parser'
@@ -118,6 +123,7 @@ export const fileWatcherService = {
   async _runStartupScan(): Promise<void> {
     try {
       log.info('File watcher: running startup scan to catch missed changes')
+      await waitForRunningScan()
       const result = await sessionService.scanSessions()
 
       // Auto-create projects for all unregistered directories
@@ -132,6 +138,7 @@ export const fileWatcherService = {
       }
 
       clientProjectService.attributeSessions()
+      setStartupImportFinished(true)
       clientProjectService.writeProjectMarkers()
       gitService
         .scanCommits()
@@ -146,6 +153,7 @@ export const fileWatcherService = {
       log.info('File watcher: startup scan complete')
     } catch (err) {
       log.warn('File watcher: startup scan failed:', err)
+      if (getStartupImportStatus().state !== 'ready') setStartupImportFinished(false)
     }
   },
 

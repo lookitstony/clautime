@@ -21,6 +21,7 @@ import {
   calendarDayStart
 } from '../../../../shared/reporting-calendar'
 import { projectAlias } from '../../../../shared/presentation-alias'
+import { applyDateShift, isValidDateShift } from '../../../../shared/invoice-date-shift'
 import type { Client, Project } from '../../../../shared/types/client-project'
 import type { GeneratedLineItem, InvoiceOverlap } from '../../../../shared/types/invoice'
 
@@ -123,6 +124,10 @@ export function InvoiceCreateFlow({
   const [endDate, setEndDate] = useState('')
   const [lineItems, setLineItems] = useState<EditableLineItem[]>([])
   const [memo, setMemo] = useState('')
+  const [shiftDates, setShiftDates] = useState(false)
+  const [shiftDays, setShiftDays] = useState('7')
+  const [shiftReason, setShiftReason] = useState('')
+  const [shiftDisclosed, setShiftDisclosed] = useState(true)
   const [daysUntilDue, setDaysUntilDue] = useState(30)
   const [achOnly, setAchOnly] = useState(() => localStorage.getItem('invoice-ach-only') === 'true')
   const [showAchError, setShowAchError] = useState(false)
@@ -169,7 +174,22 @@ export function InvoiceCreateFlow({
     startDate <= endDate &&
     !workspacePolicy.isPending &&
     !workspacePolicy.isError
+  const dateShift = shiftDates
+    ? { days: Number(shiftDays), reason: shiftReason.trim(), disclosed: shiftDisclosed }
+    : undefined
+  // The text sent to Stripe; the fields above keep the real work dates.
+  const invoiceText = { descriptions: lineItems.map((item) => item.description), memo }
+  const shiftedText =
+    dateShift && Number.isInteger(dateShift.days) && Math.abs(dateShift.days) <= 366
+      ? applyDateShift(
+          invoiceText,
+          dateShift,
+          { start: startDate, end: endDate },
+          lineItems.flatMap((item) => (item.lineDate ? [item.lineDate] : []))
+        )
+      : invoiceText
   const isSendReady =
+    (!dateShift || (isValidDateShift(dateShift) && !!startDate && !!endDate)) &&
     lineItems.length > 0 &&
     lineItems.every((item) => item.description.trim() && parseFloat(item.amount) > 0)
 
@@ -334,11 +354,11 @@ export function InvoiceCreateFlow({
       const rateCents = selectedClient?.billableRate
         ? Math.round(selectedClient.billableRate * 100)
         : 0
-      const stripeLineItems = lineItems.map((item) => {
+      const stripeLineItems = lineItems.map((item, index) => {
         const hours = parseFloat(item.hours)
         const hasHours = !isNaN(hours) && hours > 0 && rateCents > 0
         return {
-          description: item.description.trim(),
+          description: shiftedText.descriptions[index].trim(),
           amountCents: Math.round(parseFloat(item.amount) * 100),
           hours: hasHours ? hours : undefined,
           rateCents: hasHours ? rateCents : undefined
@@ -355,7 +375,8 @@ export function InvoiceCreateFlow({
       const request = {
         clientId: selectedClientId,
         lineItems: stripeLineItems,
-        memo: memo.trim() || undefined,
+        memo: shiftedText.memo.trim() || undefined,
+        dateShift,
         daysUntilDue,
         periodStart: startDate || undefined,
         periodEnd: endDate || undefined,
@@ -616,7 +637,8 @@ export function InvoiceCreateFlow({
         >
           {generate.isPending || isGenerating ? (
             <>
-              <LoaderCircle className="mr-2 h-4 w-4 animate-spin" /> Generating...
+              <LoaderCircle className="mr-2 h-4 w-4 animate-spin" /> Importing sessions, then
+              generating...
             </>
           ) : (
             <>
@@ -698,6 +720,59 @@ export function InvoiceCreateFlow({
               placeholder="Invoice memo (auto-generated with line items)"
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] resize-vertical"
             />
+          </div>
+
+          <div className="mt-3 space-y-2 text-[12px] text-[var(--text-secondary)]">
+            <label className="flex w-fit items-center gap-2 select-none">
+              <input
+                type="checkbox"
+                checked={shiftDates}
+                onChange={(e) => setShiftDates(e.target.checked)}
+                className="h-4 w-4 accent-[var(--accent)]"
+              />
+              Shift the dates on this invoice
+            </label>
+            {shiftDates && (
+              <div className="space-y-2 rounded border border-[var(--surface-border)] p-3">
+                <label className="flex items-center gap-2">
+                  Move dates by
+                  <input
+                    type="number"
+                    step={1}
+                    min={-366}
+                    max={366}
+                    value={shiftDays}
+                    onChange={(e) => setShiftDays(e.target.value)}
+                    className="w-16 rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-2 py-1 text-center tabular-nums text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                  days
+                </label>
+                <label className="block">
+                  Reason (required, private: saved in ClauTime, never on the invoice)
+                  <textarea
+                    rows={2}
+                    value={shiftReason}
+                    onChange={(e) => setShiftReason(e.target.value)}
+                    className="mt-1 w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                  />
+                </label>
+                <label className="flex w-fit items-center gap-2 select-none">
+                  <input
+                    type="checkbox"
+                    checked={shiftDisclosed}
+                    onChange={(e) => setShiftDisclosed(e.target.checked)}
+                    className="h-4 w-4 accent-[var(--accent)]"
+                  />
+                  State the real work dates in the invoice memo
+                </label>
+                <div>
+                  The invoice will read:
+                  <div className="mt-1 max-h-96 overflow-auto rounded bg-[var(--background-primary)] p-2 whitespace-pre-wrap text-[var(--text-primary)]">
+                    {[...shiftedText.descriptions, shiftedText.memo].filter(Boolean).join('\n\n')}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="mt-4 border-t border-[var(--surface-border)] pt-3">

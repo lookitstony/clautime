@@ -206,6 +206,23 @@ export function InvoiceDetailView({
           </div>
         </div>
 
+        {invoice.dateShift && (
+          <div className="mt-3 border-t border-[var(--surface-border)] pt-3">
+            <span className="text-[12px] text-[var(--text-muted)]">
+              Dates shifted {invoice.dateShift.days > 0 ? '+' : ''}
+              {invoice.dateShift.days} days (private, not on the invoice)
+            </span>
+            <p className="text-[13px] text-[var(--text-primary)]">{invoice.dateShift.reason}</p>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Logged {new Date(invoice.dateShift.createdAt).toLocaleString()}. The period and line
+              dates shown here are the real work dates.{' '}
+              {invoice.dateShift.disclosed
+                ? 'The invoice memo states them.'
+                : 'The invoice does not state them.'}
+            </p>
+          </div>
+        )}
+
         {invoice.memo && (
           <div className="mt-3 border-t border-[var(--surface-border)] pt-3">
             <span className="text-[12px] text-[var(--text-muted)]">Memo</span>

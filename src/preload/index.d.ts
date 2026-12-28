@@ -73,6 +73,9 @@ interface WorkspaceApi {
 }
 
 interface SessionsApi {
+  getImportStatus(): Promise<
+    IpcResult<import('../shared/types/session').StartupImportStatus>
+  >
   replaceSavedHistory(
     sourceFile: string,
     fingerprint: string,
