@@ -3,7 +3,7 @@ import { parseSessionFile } from '../parsers/session-parser'
 import { parseCodexSessionFile } from '../parsers/codex-parser'
 import { parseGeminiSessionFile } from '../parsers/gemini-parser'
 import { parseOpencodeSessionFile } from '../parsers/opencode-parser'
-import { collectUnreadable } from '../parsers/read-failures'
+import { collectUnreadable, type ReadFailures } from '../parsers/read-failures'
 import type { ParsedSessionData } from '../parsers/types'
 import type { SessionTool } from '../../shared/types/session'
 
@@ -12,10 +12,9 @@ export interface ParseWorkRequest {
   offsets: Record<string, number>
 }
 
-/** `data` is null when the file holds nothing to track; `unreadable` lists what couldn't be read. */
-export interface ParseOutcome {
+/** `data` is null when the file holds nothing to track, or couldn't be read at all. */
+export interface ParseOutcome extends ReadFailures {
   data: ParsedSessionData | null
-  unreadable: string[]
 }
 
 export interface ParseWorkResponse {
@@ -49,7 +48,7 @@ parentPort?.on('message', async (req: ParseWorkRequest) => {
         )
       )
     } catch {
-      results.push({ data: null, unreadable: [entry.path] })
+      results.push({ data: null, unreadable: [entry.path], damaged: [] })
     }
   }
   const response: ParseWorkResponse = { results }

@@ -3,7 +3,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   session: { _scanInProgress: false, scanSessions: vi.fn() },
-  attributeSessions: vi.fn()
+  attributeSessions: vi.fn(),
+  settings: new Map<string, string>()
+}))
+vi.mock('./settings-service', () => ({
+  settingsService: {
+    getSetting: (key: string) => mocks.settings.get(key) ?? null,
+    setSetting: (key: string, value: string) => mocks.settings.set(key, value)
+  }
 }))
 vi.mock('./session-service', () => ({ sessionService: mocks.session }))
 vi.mock('./client-project-service', () => ({
@@ -63,4 +70,13 @@ it('scans for each of two requests made at once', async () => {
   await vi.advanceTimersByTimeAsync(500)
   await both
   expect(mocks.session.scanSessions).toHaveBeenCalledTimes(2)
+})
+
+it('remembers a damaged file once accepted, but keeps asking about a locked one', async () => {
+  mocks.session.scanSessions.mockResolvedValue({ damaged: ['broken'], unreadable: ['locked'] })
+  await expect(importSessionsBeforeBilling()).rejects.toThrow("couldn't read locked, broken.")
+  await importSessionsBeforeBilling(true)
+  await expect(importSessionsBeforeBilling()).rejects.toThrow("couldn't read locked.")
+  mocks.session.scanSessions.mockResolvedValue({ damaged: ['broken'] })
+  await expect(importSessionsBeforeBilling()).resolves.toBeUndefined()
 })

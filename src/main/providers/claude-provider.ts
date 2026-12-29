@@ -1,4 +1,6 @@
-import { basename } from 'node:path'
+import { existsSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { noteUnreadable } from '../parsers/read-failures'
 import { discoverSessionFiles, parseSessionFile } from '../parsers'
 import { getClaudeConfigDirs } from '../services/discovery-service'
 import { settingsService } from '../services/settings-service'
@@ -11,7 +13,11 @@ import type { SessionProvider, ProviderDiscoverOptions, ProviderSessionMeta } fr
  * every ~/.claude* profile so switching accounts keeps tracking.
  */
 async function resolveDirs(rootOverride?: string): Promise<string[]> {
-  const override = rootOverride ?? settingsService.getSetting('claude_dir') ?? undefined
+  const chosen = settingsService.getSetting('claude_dir')
+  // Unlike a default folder, one chosen in Settings is expected to be there (e.g. an unplugged drive).
+  if (!rootOverride && chosen && !existsSync(join(chosen, 'projects')))
+    noteUnreadable(join(chosen, 'projects'), new Error('The chosen Claude folder is missing'))
+  const override = rootOverride ?? chosen ?? undefined
   return override ? [override] : getClaudeConfigDirs()
 }
 

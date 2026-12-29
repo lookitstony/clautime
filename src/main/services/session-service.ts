@@ -10,7 +10,7 @@ import {
   journalMappedSplitCopies
 } from './folder-sync-session-local'
 import { stat } from 'node:fs/promises'
-import { setImmediate as yieldToMainLoop } from 'node:timers/promises'
+import { setImmediate as yieldToMainLoop, setTimeout as delay } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import { join, basename, dirname, sep } from 'node:path'
 import {
@@ -508,7 +508,10 @@ export const sessionService = {
     const entries = filesToProcess.map((path) => ({ path, providerId: providerForFile(path).id }))
     const outcomes = await parseSessionFiles(entries, offsets)
     // A file another program held for a moment can usually be read on a second try.
-    const failed = entries.flatMap((_, i) => (outcomes[i].unreadable.length > 0 ? [i] : []))
+    const failed = entries.flatMap((_, i) =>
+      outcomes[i].unreadable.length + outcomes[i].damaged.length > 0 ? [i] : []
+    )
+    if (failed.length > 0) await delay(250)
     const retried = await parseSessionFiles(
       failed.map((i) => entries[i]),
       offsets
@@ -516,20 +519,34 @@ export const sessionService = {
     failed.forEach((i, n) => (outcomes[i] = retried[n]))
 
     const parsedSessions: ParsedSessionData[] = []
-    /** Files read only in part: what was read is kept, but they stay due for the next scan. */
-    const partlyRead = new Set<string>()
-    for (const [i, { data: p, unreadable: failures }] of outcomes.entries()) {
+    const damaged: string[] = []
+    /** Damaged files stay due for every scan, so billing keeps hearing about them. */
+    const incomplete = new Set<string>()
+    for (const [i, { data: p, ...failures }] of outcomes.entries()) {
+      const { path } = entries[i]
+      const hasFailed = failures.unreadable.length + failures.damaged.length > 0
       // Codex has no excluded-dir convention — filter piped-swarm worktrees by
       // cwd. An incremental tail may not contain a cwd line, so fall back to
       // the cwd already stored for this file.
-      const cwd = p?.projectDirectory ?? storedCwdForFile(db, entries[i].path)
+      let cwd = p?.projectDirectory ?? storedCwdForFile(db, path)
+      if (!cwd && hasFailed)
+        cwd =
+          (
+            await providerForFile(path)
+              .readMeta(path)
+              .catch(() => null)
+          )?.cwd ?? null
       if (cwd && isExcludedProjectPath(cwd)) continue
-      unreadable.push(...failures)
-      if (!p) continue
-      if (failures.length > 0) partlyRead.add(p.sourceFile)
+      unreadable.push(...failures.unreadable)
+      damaged.push(...failures.damaged)
+      // Import nothing from a file until all of it can be read: a project or an earlier start that
+      // turns up later would not be applied to sessions already saved without it.
+      if (!p || failures.unreadable.length > 0) continue
+      if (hasFailed) incomplete.add(p.sourceFile)
       parsedSessions.push(p)
     }
-    if (unreadable.length > 0) log.warn('Could not read during scan:', unreadable)
+    if (unreadable.length + damaged.length > 0)
+      log.warn('Could not read during scan:', { unreadable, damaged })
 
     // 4. Store raw messages in DB (with dedup)
     await storeRawMessages(parsedSessions, false)
@@ -580,7 +597,7 @@ export const sessionService = {
             sessionCount: activeCount,
             lastFileSize: p.fileOffsets?.[p.sourceFile] ?? fileSizes.get(p.sourceFile) ?? 0
           }
-          if (!partlyRead.has(p.sourceFile))
+          if (!incomplete.has(p.sourceFile))
             tx.insert(scanState)
               .values({ filePath: p.sourceFile, ...checkpoint })
               .onConflictDoUpdate({ target: scanState.filePath, set: checkpoint })
@@ -629,7 +646,8 @@ export const sessionService = {
       durationMs,
       attributedCount: 0,
       ...(errors.length > 0 ? { errors } : {}),
-      ...(unreadable.length > 0 ? { unreadable } : {})
+      ...(unreadable.length > 0 ? { unreadable } : {}),
+      ...(damaged.length > 0 ? { damaged } : {})
     }
   },
 
@@ -894,8 +912,12 @@ export const sessionService = {
     const entries = allFiles.map((path) => ({ path, providerId: providerForFile(path).id }))
     for (let i = 0; i < entries.length; i += BACKFILL_CHUNK) {
       const parsed = await parseSessionFiles(entries.slice(i, i + BACKFILL_CHUNK), {})
-      for (const [n, { data: p, unreadable }] of parsed.entries()) {
-        if (unreadable.length > 0) incomplete.add(entries[i + n].path)
+      for (const [n, { data: p, unreadable, damaged }] of parsed.entries()) {
+        // Left for the scan that follows, which reports them.
+        if (unreadable.length + damaged.length > 0) {
+          incomplete.add(entries[i + n].path)
+          continue
+        }
         if (!p) continue
         if (p.projectDirectory && isExcludedProjectPath(p.projectDirectory)) continue
         await storeRawMessages([p])

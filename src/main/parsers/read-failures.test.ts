@@ -39,6 +39,8 @@ const write = (parts: string[], text = '{}'): string => {
 }
 const failures = async (read: () => Promise<unknown>): Promise<string[]> =>
   (await collectUnreadable(read)).unreadable
+const damage = async (read: () => Promise<unknown>): Promise<string[]> =>
+  (await collectUnreadable(read)).damaged
 
 it.each([
   ['claude', 'projects/p/s.jsonl', ['projects', 'projects/p'], discoverSessionFiles],
@@ -79,7 +81,7 @@ it('reports Claude subagent files it cannot read', async () => {
 
 it('reports a cut-off Gemini file, and a project marker until it can be read', async () => {
   const cut = write(['p', 'chats', 'session-1.json'], '{"messages": [')
-  expect(await failures(() => parseGeminiSessionFile(cut))).toEqual([cut])
+  expect(await damage(() => parseGeminiSessionFile(cut))).toEqual([cut])
   const chat = write(
     ['p', 'chats', 'session-2.json'],
     JSON.stringify({
@@ -98,9 +100,15 @@ it('reports OpenCode messages it cannot read, but not a session without any', as
   const session = write(['session', 'p', 'ses_1.json'], '{"id":"ses_1","directory":"/x"}')
   expect(await failures(() => parseOpencodeSessionFile(session))).toEqual([])
   const message = write(['message', 'ses_1', 'msg_1.json'], '{')
-  expect(await failures(() => parseOpencodeSessionFile(session))).toEqual([message])
+  expect(await damage(() => parseOpencodeSessionFile(session))).toEqual([message])
   locked.add(join(root, 'message', 'ses_1'))
   expect(await failures(() => parseOpencodeSessionFile(session))).toEqual([
     join(root, 'message', 'ses_1')
   ])
+})
+
+it('reports a chosen OpenCode folder that is missing', async () => {
+  vi.stubEnv('OPENCODE_DATA_DIR', join(root, 'gone'))
+  expect(await failures(() => discoverOpencodeSessionFiles())).toEqual([join(root, 'gone')])
+  vi.unstubAllEnvs()
 })

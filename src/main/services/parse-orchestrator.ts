@@ -37,7 +37,7 @@ async function parseInline(
       )
     } catch (err) {
       log.warn(`Parse failed for ${entry.path}:`, err)
-      results.push({ data: null, unreadable: [entry.path] })
+      results.push({ data: null, unreadable: [entry.path], damaged: [] })
     }
   }
   return results
