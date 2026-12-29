@@ -528,3 +528,24 @@ it('skips files changed since the cutoff when cleaning automatically', async () 
   expect(await readFile(file, 'utf-8')).toBe(KEY)
   expect(await secretScanService.redactFindings(new Date(Date.now() + 60_000))).toBe(1)
 })
+
+it('never lets a broad custom pattern reach other fields', async () => {
+  const data = { type: 'user', timestamp: '2026-01-01', m: 'to me@corp.com' }
+  expect(await redactJson(data, '\\S*@corp\\.com')).toEqual({ ...data, m: 'to [C]' })
+  expect(open()).toBe(0)
+})
+
+it('leaves a custom match that needs its key alone, and open', async () => {
+  const data = { content: 'tok_abc', t: 'kept' }
+  expect(await redactJson(data, 'content":"tok_\\w+')).toEqual(data)
+  expect(open()).toBe(1)
+})
+
+it('redacts passwords with spaces, and leaves numeric ones open', async () => {
+  const after = await redactJson({ password: 'tr0ubador horse battery', t: 'kept' })
+  expect(after).toEqual({ password: '[REDACTED-config-password]', t: 'kept' })
+  db.delete(secretFindings).run()
+  const numeric = { password: 1234567890, u: 'b' }
+  expect(await redactJson(numeric)).toEqual(numeric)
+  expect(open()).toBeGreaterThan(0)
+})

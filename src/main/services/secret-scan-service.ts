@@ -491,7 +491,7 @@ const PATTERN_DEFS: PatternDef[] = [
     id: 'private-key',
     label: 'Private Key',
     source:
-      '-----BEGIN\\s+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----(?:[^-]*(?:-(?!----)[^-]*)*-----END [A-Z ]*PRIVATE KEY-----|(?:(?:\\\\[nr]|\\s)+[A-Za-z0-9+/=]{40,})+(?:(?:\\\\[nr]|\\s)+[A-Za-z0-9+/=]+)?)?',
+      '-----BEGIN\\s+(?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----(?:[^-]*(?:-(?!----)[^-]*)*-----END [A-Z ]*PRIVATE KEY-----|(?:(?:\\\\+[nr]|\\s)+[A-Za-z0-9+/=]{20,})+(?:(?:\\\\+[nr]|\\s)+[A-Za-z0-9+/=]+)?)?',
     flags: '',
     severity: 'critical',
     redactLabel: 'REDACTED-private-key'
@@ -584,7 +584,8 @@ const PATTERN_DEFS: PatternDef[] = [
   {
     id: 'json-config-password',
     label: 'JSON/Config Password',
-    source: '(?:password|passwd|pwd)(?:[\\\\]*")?\\s*:\\s*(?:[\\\\]*")?\\s*[^\\s"\\\\]{8,}',
+    source:
+      '(?:password|passwd|pwd)(?:[\\\\]*")?\\s*:\\s*(?:[\\\\]*"\\s*[^"\\\\]{8,}|\\s*[^\\s"\\\\]{8,})',
     flags: 'i',
     severity: 'high',
     redactLabel: 'REDACTED-config-password'
@@ -664,9 +665,9 @@ function isRedactionLabel(text: string, pattern: PatternDef): boolean {
 }
 
 /**
- * Where a pattern's secrets are on a line. In JSON a match is cut to the first value it touches, so
- * quotes and later fields such as the timestamp survive, and the search goes on right after it.
- * `complete` is false when a match has no text to replace, such as a bare number.
+ * Where a pattern's secrets are on a line. In JSON only text inside strings is replaced, so quotes
+ * and other fields such as the timestamp survive. `complete` is false when a match has a part that
+ * cannot be replaced that way, such as a bare number.
  */
 function secretRanges(
   line: string,
@@ -674,42 +675,53 @@ function secretRanges(
   strings: JsonString[] | null
 ): { ranges: Range[]; complete: boolean } {
   const label = `[${JSON.stringify(pattern.redactLabel || pattern.label).slice(1, -1)}]`
-  const regex = makeGlobalRegex(pattern)
   const ranges: Range[] = []
   let complete = true
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(line)) !== null) {
-    if (!match[0]) {
-      regex.lastIndex++
-      continue
-    }
-    const from = match.index
-    const to = from + match[0].length
-    if (isRedactionLabel(match[0], pattern)) continue
-    if (!strings) {
-      ranges.push({ start: from, end: to, label })
-      continue
-    }
-    const touched = strings.filter((text) => text.start < to && from < text.end)
-    const value = touched.find((text) => !text.isKey)
-    // Built-in patterns only use a key to recognise the value; a custom one may be after the key.
-    const targets = new Set(
-      pattern.id.startsWith('custom:') ? [touched[0], value] : [value ?? touched[0]]
-    )
-    if (!touched.length) complete = false
-    for (const text of targets) {
-      if (!text) continue
-      const start = Math.max(from, text.start)
-      const end = Math.min(to, text.end)
-      // Never split an escape.
-      const range = {
-        start: escapeAround(line, start)?.start ?? start,
-        end: escapeAround(line, end)?.end ?? end,
-        label
+  const eachMatch = (
+    text: string,
+    onMatch: (start: number, end: number) => number | void
+  ): void => {
+    const regex = makeGlobalRegex(pattern)
+    let match: RegExpExecArray | null
+    while ((match = regex.exec(text)) !== null) {
+      if (!match[0]) regex.lastIndex++
+      else if (!isRedactionLabel(match[0], pattern)) {
+        regex.lastIndex = onMatch(match.index, regex.lastIndex) ?? regex.lastIndex
       }
-      ranges.push(range)
-      regex.lastIndex = Math.max(range.end, from + 1)
     }
+  }
+  const add = (start: number, end: number): number => {
+    // Never split an escape.
+    const from = strings ? (escapeAround(line, start)?.start ?? start) : start
+    const to = strings ? (escapeAround(line, end)?.end ?? end) : end
+    ranges.push({ start: from, end: to, label })
+    return to
+  }
+
+  if (!strings) {
+    eachMatch(line, (start, end) => void add(start, end))
+  } else if (pattern.id.startsWith('custom:')) {
+    // Any pattern the user can write, so never let one reach from one field into another.
+    for (const text of strings) {
+      eachMatch(
+        line.slice(text.start, text.end),
+        (start, end) => void add(text.start + start, text.start + end)
+      )
+    }
+    eachMatch(line, (start, end) => {
+      if (!ranges.some((range) => range.start < end && start < range.end)) complete = false
+    })
+  } else {
+    // Built-in patterns may start at the key that names the secret; the secret is the value.
+    eachMatch(line, (start, end) => {
+      const touched = strings.filter((text) => text.start < end && start < text.end)
+      const target = touched.find((text) => !text.isKey) ?? touched.find((text) => end <= text.end)
+      if (!target) {
+        complete = false
+        return
+      }
+      return Math.max(add(Math.max(start, target.start), Math.min(end, target.end)), start + 1)
+    })
   }
   return { ranges, complete }
 }
