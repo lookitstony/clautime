@@ -80,9 +80,7 @@ vi.mock('../providers', () => {
 
 // Mock fs/promises stat
 const mockStat = vi.fn()
-const mockOpen = vi.fn()
 vi.mock('node:fs/promises', () => ({
-  open: (...args: unknown[]) => mockOpen(...(args as [])),
   stat: (...args: unknown[]) => mockStat(...(args as []))
 }))
 
@@ -107,6 +105,7 @@ import { sessionService } from './session-service'
 import { adoptInitialWorkspacePolicy } from './workspace-policy'
 import { workspacePolicy } from '../db/schema/workspace-policy'
 import { reconciliationFingerprint } from './session-reconciliation'
+import { noteUnreadable } from '../parsers/read-failures'
 import type { ParsedSessionData, ParsedMessage } from '../parsers/types'
 
 const schema = {
@@ -952,45 +951,63 @@ describe('sessionService', () => {
     describe('files that cannot be read', () => {
       const file = '/home/user/.claude/projects/test/locked.jsonl'
       const fail = (code: string): Error => Object.assign(new Error(code), { code })
-      const readable = { read: async () => ({ bytesRead: 0 }), close: async () => {} }
+      const parsed = (): ParsedSessionData =>
+        makeParsedSession(file, [
+          makeMessage('2026-03-04T10:00:00Z'),
+          makeMessage('2026-03-04T10:05:00Z')
+        ])
       beforeEach(() => {
         mockDiscoverFiles.mockResolvedValue([file])
         mockStat.mockResolvedValue({ mtime: new Date('2026-03-04T12:00:00Z'), size: 10 })
         mockParseFile.mockReset().mockResolvedValue(null)
-        mockOpen.mockReset().mockResolvedValue(readable)
       })
-      const scan = async (): Promise<string[] | undefined> =>
-        (await sessionService.scanSessions('/home/user/.claude')).unreadable
+      const scan = (): ReturnType<typeof sessionService.scanSessions> =>
+        sessionService.scanSessions('/home/user/.claude')
 
-      it('reports a locked file', async () => {
-        mockOpen.mockRejectedValue(fail('EBUSY'))
-        expect(await scan()).toEqual([file])
+      it('reports a file that fails twice', async () => {
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable(file, fail('EBUSY'))
+          return null
+        })
+        expect((await scan()).unreadable).toEqual([file])
       })
       it('reports a file it cannot check for changes', async () => {
         mockStat.mockRejectedValue(fail('EPERM'))
-        expect(await scan()).toEqual([file])
+        expect((await scan()).unreadable).toEqual([file])
       })
-      it('reports a provider whose files cannot be listed', async () => {
-        mockDiscoverFiles.mockRejectedValue(fail('EACCES'))
-        expect(await scan()).toEqual(['all claude sessions'])
+      it('reports a provider or folder that cannot be listed', async () => {
+        mockDiscoverFiles.mockRejectedValueOnce(fail('EACCES'))
+        expect((await scan()).unreadable).toEqual(['all claude sessions'])
+        mockDiscoverFiles.mockImplementationOnce(async () => {
+          noteUnreadable('/folder', fail('EACCES'))
+          return []
+        })
+        expect((await scan()).unreadable).toEqual(['/folder'])
       })
-      it('ignores a file with nothing in it, or deleted meanwhile', async () => {
-        expect(await scan()).toBeUndefined()
-        mockOpen.mockRejectedValue(fail('ENOENT'))
-        expect(await scan()).toBeUndefined()
+      it('reads a file with nothing in it once and does not report it', async () => {
+        expect((await scan()).unreadable).toBeUndefined()
+        expect(mockParseFile).toHaveBeenCalledTimes(1)
       })
       it('imports a file that was only locked for a moment', async () => {
         mockParseFile
-          .mockResolvedValueOnce(null)
-          .mockResolvedValue(
-            makeParsedSession(file, [
-              makeMessage('2026-03-04T10:00:00Z'),
-              makeMessage('2026-03-04T10:05:00Z')
-            ])
-          )
-        const result = await sessionService.scanSessions('/home/user/.claude')
-        expect(result.unreadable).toBeUndefined()
-        expect(result.newSessions).toBe(1)
+          .mockImplementationOnce(async () => {
+            noteUnreadable(file, fail('EBUSY'))
+            return null
+          })
+          .mockResolvedValue(parsed())
+        expect(await scan()).toMatchObject({ newSessions: 1 })
+      })
+      it('reads a partly read file again on the next scan', async () => {
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable('/subagent.jsonl', fail('EBUSY'))
+          return parsed()
+        })
+        expect(await scan()).toMatchObject({ newSessions: 1, unreadable: ['/subagent.jsonl'] })
+        expect(await scan()).toMatchObject({ updatedFiles: 1, unreadable: ['/subagent.jsonl'] })
+        mockParseFile.mockReset().mockResolvedValue(parsed())
+        expect((await scan()).unreadable).toBeUndefined()
+        await scan()
+        expect(mockParseFile).toHaveBeenCalledTimes(1)
       })
     })
 

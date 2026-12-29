@@ -3,6 +3,7 @@ import { realpathSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import log from 'electron-log'
+import { noteUnreadable } from './read-failures'
 import type { ParsedSessionData, ParsedMessage, TokenUsage } from './types'
 import { geminiActivityEvidence } from './gemini-activity-identity'
 
@@ -56,7 +57,8 @@ export async function discoverGeminiSessionFiles(tmpDir?: string): Promise<strin
   let projectDirs: import('node:fs').Dirent<string>[]
   try {
     projectDirs = await readdir(root, { withFileTypes: true, encoding: 'utf8' })
-  } catch {
+  } catch (err) {
+    noteUnreadable(root, err)
     return files // No ~/.gemini/tmp — Gemini CLI not installed
   }
 
@@ -66,7 +68,8 @@ export async function discoverGeminiSessionFiles(tmpDir?: string): Promise<strin
     let entries: import('node:fs').Dirent<string>[]
     try {
       entries = await readdir(chatsDir, { withFileTypes: true, encoding: 'utf8' })
-    } catch {
+    } catch (err) {
+      noteUnreadable(chatsDir, err)
       continue // dirs like tmp/bin have no chats/
     }
     for (const entry of entries) {
@@ -112,8 +115,12 @@ async function readProjectRoot(projectDir: string): Promise<string | null> {
   try {
     const content = await readFile(join(projectDir, '.project_root'), 'utf-8')
     root = content.trim() ? canonicalizeCasing(content.trim()) : null
-  } catch {
-    root = null // hash-named dir from an older CLI — no marker
+  } catch (err) {
+    // A hash-named dir from an older CLI has no marker; any other failure may pass, so isn't cached.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      noteUnreadable(join(projectDir, '.project_root'), err)
+      return null
+    }
   }
   projectRootCache.set(projectDir, root)
   return root
@@ -210,6 +217,7 @@ export async function parseGeminiSessionFile(filePath: string): Promise<ParsedSe
     data = await readGeminiChatFile(filePath)
   } catch (err) {
     log.warn(`Failed to read Gemini session file: ${filePath}`, err)
+    noteUnreadable(filePath, err)
     return null
   }
   if (!data || !Array.isArray(data.messages) || data.messages.length === 0) return null

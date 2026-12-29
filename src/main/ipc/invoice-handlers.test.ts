@@ -53,7 +53,7 @@ vi.mock('../services/invoice-service', () => ({
 const generateLineItems = vi.fn()
 const importSessionsBeforeBilling = vi.fn()
 vi.mock('../services/session-import-gate', () => ({
-  importSessionsBeforeBilling: () => importSessionsBeforeBilling()
+  importSessionsBeforeBilling: (allow?: boolean) => importSessionsBeforeBilling(allow)
 }))
 
 const { registerInvoiceHandlers, persistDraft } = await import('./invoice-handlers')
@@ -329,6 +329,14 @@ it('generates line items only after the session import finishes, and never after
   importSessionsBeforeBilling.mockRejectedValueOnce(new Error('scan failed'))
   expect(await invoke('invoice:generateLineItems', period)).toMatchObject({ success: false })
   expect(generateLineItems).toHaveBeenCalledTimes(1)
+
+  importSessionsBeforeBilling.mockRejectedValueOnce(new AppError('SESSIONS_UNREADABLE', 'a'))
+  expect(await invoke('invoice:generateLineItems', period)).toMatchObject({
+    error: { code: 'SESSIONS_UNREADABLE' }
+  })
+  expect(generateLineItems).toHaveBeenCalledTimes(1)
+  await invoke('invoice:generateLineItems', { ...period, allowUnreadable: true })
+  expect(importSessionsBeforeBilling).toHaveBeenLastCalledWith(true)
 })
 
 it('logs a date shift and its private reason before Stripe is called, once per draft', async () => {

@@ -273,6 +273,7 @@ interface InvoiceApi {
     startDate: string
     endDate: string
     projectId?: number
+    allowUnreadable?: boolean
   }): Promise<IpcResult<GenerateLineItemsResult>>
   getAll(filters?: { clientId?: number; status?: string }): Promise<IpcResult<LocalInvoice[]>>
   getById(localId: number): Promise<IpcResult<LocalInvoiceDetail | null>>

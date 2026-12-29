@@ -2,6 +2,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import log from 'electron-log'
+import { noteUnreadable } from './read-failures'
 import type { ParsedSessionData, ParsedMessage, TokenUsage } from './types'
 import { OpencodeIdentityCapture } from './opencode-activity-identity'
 
@@ -57,7 +58,8 @@ export async function discoverOpencodeSessionFiles(storageDir?: string): Promise
   let projectDirs: import('node:fs').Dirent<string>[]
   try {
     projectDirs = await readdir(sessionRoot, { withFileTypes: true, encoding: 'utf8' })
-  } catch {
+  } catch (err) {
+    noteUnreadable(sessionRoot, err)
     return files // No storage/session — OpenCode not installed
   }
 
@@ -71,7 +73,8 @@ export async function discoverOpencodeSessionFiles(storageDir?: string): Promise
           files.push(join(projectDir, entry.name))
         }
       }
-    } catch {
+    } catch (err) {
+      noteUnreadable(projectDir, err)
       continue
     }
   }
@@ -134,7 +137,8 @@ function storageRootFor(sessionFile: string): string {
 async function readSessionInfo(sessionFile: string): Promise<OpencodeSessionInfo | null> {
   try {
     return JSON.parse(await readFile(sessionFile, 'utf-8'))
-  } catch {
+  } catch (err) {
+    noteUnreadable(sessionFile, err)
     return null
   }
 }
@@ -151,11 +155,12 @@ async function resolveSessionCwd(
 ): Promise<string | null> {
   if (info.directory && info.directory !== '/') return info.directory
   if (!info.projectID) return null
+  const projectFile = join(storageRootFor(sessionFile), 'project', `${info.projectID}.json`)
   try {
-    const projectFile = join(storageRootFor(sessionFile), 'project', `${info.projectID}.json`)
     const project = JSON.parse(await readFile(projectFile, 'utf-8')) as { worktree?: string }
     return project.worktree && project.worktree !== '/' ? project.worktree : null
-  } catch {
+  } catch (err) {
+    noteUnreadable(projectFile, err)
     return null
   }
 }
@@ -237,7 +242,8 @@ async function readMessageParts(
   let entries: string[]
   try {
     entries = await readdir(partDir)
-  } catch {
+  } catch (err) {
+    noteUnreadable(partDir, err)
     identityCapture.invalidate('unreadable-parts')
     return { toolNames, progressTimestamps }
   }
@@ -247,7 +253,8 @@ async function readMessageParts(
     let part: OpencodePart
     try {
       part = JSON.parse(await readFile(join(partDir, name), 'utf-8'))
-    } catch {
+    } catch (err) {
+      noteUnreadable(join(partDir, name), err)
       identityCapture.invalidate('malformed-part')
       continue
     }
@@ -288,7 +295,8 @@ export async function parseOpencodeSessionFile(
     messageFiles = (await readdir(messageDir)).filter(
       (n) => n.startsWith('msg_') && n.endsWith('.json')
     )
-  } catch {
+  } catch (err) {
+    noteUnreadable(messageDir, err)
     return null // no messages recorded — nothing billable
   }
 
@@ -301,8 +309,9 @@ export async function parseOpencodeSessionFile(
     let msg: OpencodeMessage
     try {
       msg = JSON.parse(await readFile(join(messageDir, name), 'utf-8'))
-    } catch {
+    } catch (err) {
       log.warn(`Malformed OpenCode message file ${name} in ${messageDir}, skipping`)
+      noteUnreadable(join(messageDir, name), err)
       identityCapture.invalidate('malformed-message')
       continue
     }

@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
 import log from 'electron-log/main.js'
+import { noteUnreadable } from '../parsers/read-failures'
 import { isExcludedProjectDir, isExcludedProjectPath, getProjectName } from '../../shared/paths'
 import { codexProvider } from '../providers/codex-provider'
 import { geminiProvider } from '../providers/gemini-provider'
@@ -98,7 +99,8 @@ export async function getClaudeConfigDirs(): Promise<string[]> {
   let entries: import('node:fs').Dirent<string>[]
   try {
     entries = await readdir(home, { withFileTypes: true, encoding: 'utf8' })
-  } catch {
+  } catch (err) {
+    noteUnreadable(home, err)
     return [fallback]
   }
 
@@ -111,7 +113,8 @@ export async function getClaudeConfigDirs(): Promise<string[]> {
       // Only include profiles that actually hold session data.
       await readdir(join(base, 'projects'))
       dirs.push(base)
-    } catch {
+    } catch (err) {
+      noteUnreadable(join(base, 'projects'), err)
       // No projects/ subdir — not a session-bearing profile, skip.
     }
   }

@@ -2,6 +2,7 @@ import { open, readdir } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
 import log from 'electron-log'
+import { noteUnreadable } from './read-failures'
 import { readJsonlLines } from './line-reader'
 import { CodexIdentityCapture } from './codex-activity-identity'
 import type { ParsedSessionData, ParsedMessage, TokenUsage } from './types'
@@ -58,7 +59,8 @@ export async function discoverCodexSessionFiles(sessionsDir?: string): Promise<s
   let years: import('node:fs').Dirent<string>[]
   try {
     years = await readdir(root, { withFileTypes: true, encoding: 'utf8' })
-  } catch {
+  } catch (err) {
+    noteUnreadable(root, err)
     return files // No ~/.codex/sessions — Codex not installed
   }
 
@@ -68,7 +70,8 @@ export async function discoverCodexSessionFiles(sessionsDir?: string): Promise<s
     let months: import('node:fs').Dirent<string>[]
     try {
       months = await readdir(yearDir, { withFileTypes: true, encoding: 'utf8' })
-    } catch {
+    } catch (err) {
+      noteUnreadable(yearDir, err)
       continue
     }
     for (const month of months) {
@@ -77,7 +80,8 @@ export async function discoverCodexSessionFiles(sessionsDir?: string): Promise<s
       let days: import('node:fs').Dirent<string>[]
       try {
         days = await readdir(monthDir, { withFileTypes: true, encoding: 'utf8' })
-      } catch {
+      } catch (err) {
+        noteUnreadable(monthDir, err)
         continue
       }
       for (const day of days) {
@@ -90,7 +94,8 @@ export async function discoverCodexSessionFiles(sessionsDir?: string): Promise<s
               files.push(join(dayDir, entry.name))
             }
           }
-        } catch {
+        } catch (err) {
+          noteUnreadable(dayDir, err)
           continue
         }
       }
@@ -257,6 +262,7 @@ export async function parseCodexSessionFile(filePath: string): Promise<ParsedSes
       next = await lineIter.next()
     } catch (err) {
       log.warn(`Failed to read Codex session file: ${filePath}`, err)
+      noteUnreadable(filePath, err)
       return null
     }
     if (next.done) break

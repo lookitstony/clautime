@@ -2,6 +2,7 @@ import { readdir } from 'node:fs/promises'
 import { readJsonlLinesFrom, isLineBoundary } from './line-reader'
 import { join, basename, dirname } from 'node:path'
 import log from 'electron-log'
+import { noteUnreadable } from './read-failures'
 import { isExcludedProjectDir } from '../../shared/paths'
 import { mainProjectEncoded } from '../services/worktree-paths'
 import { claudeActivityIdentity, claudeProgressActivity } from './claude-activity-identity'
@@ -86,6 +87,7 @@ export async function discoverSessionFiles(
     projectDirs = await readdir(projectsDir, { withFileTypes: true, encoding: 'utf8' })
   } catch (err) {
     log.warn(`Failed to read projects directory: ${projectsDir}`, err)
+    noteUnreadable(projectsDir, err)
     return files
   }
 
@@ -107,6 +109,7 @@ export async function discoverSessionFiles(
       }
     } catch (err) {
       log.warn(`Failed to read project directory: ${projectPath}`, err)
+      noteUnreadable(projectPath, err)
     }
   }
 
@@ -161,6 +164,7 @@ export async function parseSessionFile(
       next = await lineIter.next()
     } catch (err) {
       log.warn(`Failed to read session file: ${filePath}`, err)
+      noteUnreadable(filePath, err)
       return null
     }
     if (next.done) {
@@ -293,7 +297,8 @@ async function collectSubagentData(
   let entries: import('node:fs').Dirent<string>[]
   try {
     entries = await readdir(sessionDir, { withFileTypes: true, encoding: 'utf8' })
-  } catch {
+  } catch (err) {
+    noteUnreadable(sessionDir, err)
     return { tokenUsage, messages, progressTimestamps, fileOffsets, progressEvidence }
   }
 
@@ -343,6 +348,7 @@ async function collectSubagentData(
       fileOffsets[subagentFilePath] = consumed
     } catch (err) {
       log.debug(`Failed to read subagent file: ${entry.name}`, err)
+      noteUnreadable(subagentFilePath, err)
     }
   }
 

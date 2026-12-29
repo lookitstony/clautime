@@ -3,6 +3,7 @@ import { parseSessionFile } from '../parsers/session-parser'
 import { parseCodexSessionFile } from '../parsers/codex-parser'
 import { parseGeminiSessionFile } from '../parsers/gemini-parser'
 import { parseOpencodeSessionFile } from '../parsers/opencode-parser'
+import { collectUnreadable } from '../parsers/read-failures'
 import type { ParsedSessionData } from '../parsers/types'
 import type { SessionTool } from '../../shared/types/session'
 
@@ -11,8 +12,14 @@ export interface ParseWorkRequest {
   offsets: Record<string, number>
 }
 
+/** `data` is null when the file holds nothing to track; `unreadable` lists what couldn't be read. */
+export interface ParseOutcome {
+  data: ParsedSessionData | null
+  unreadable: string[]
+}
+
 export interface ParseWorkResponse {
-  results: (ParsedSessionData | null)[]
+  results: ParseOutcome[]
 }
 
 /**
@@ -33,12 +40,16 @@ const parserFor: Record<
 }
 
 parentPort?.on('message', async (req: ParseWorkRequest) => {
-  const results: (ParsedSessionData | null)[] = []
+  const results: ParseOutcome[] = []
   for (const entry of req.entries) {
     try {
-      results.push(await parserFor[entry.providerId](entry.path, { offsets: req.offsets }))
+      results.push(
+        await collectUnreadable(() =>
+          parserFor[entry.providerId](entry.path, { offsets: req.offsets })
+        )
+      )
     } catch {
-      results.push(null)
+      results.push({ data: null, unreadable: [entry.path] })
     }
   }
   const response: ParseWorkResponse = { results }

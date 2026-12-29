@@ -41,7 +41,26 @@ it('refuses to continue when the import fails', async () => {
   await expect(importSessionsBeforeBilling()).rejects.toThrow('scan failed')
 })
 
-it('refuses to bill while a session file cannot be read', async () => {
+it('refuses to bill while a session file cannot be read, unless told to', async () => {
   mocks.session.scanSessions.mockResolvedValue({ unreadable: ['a', 'b', 'c', 'd'] })
-  await expect(importSessionsBeforeBilling()).rejects.toThrow("couldn't read: a, b, c and 1 more")
+  await expect(importSessionsBeforeBilling()).rejects.toMatchObject({
+    code: 'SESSIONS_UNREADABLE',
+    message: "ClauTime couldn't read a, b, c and 1 more."
+  })
+  expect(mocks.attributeSessions).toHaveBeenCalledTimes(1)
+  await expect(importSessionsBeforeBilling(true)).resolves.toBeUndefined()
+})
+
+it('scans for each of two requests made at once', async () => {
+  mocks.session.scanSessions.mockImplementation(async () => {
+    expect(mocks.session._scanInProgress).toBe(false)
+    mocks.session._scanInProgress = true
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    mocks.session._scanInProgress = false
+    return {}
+  })
+  const both = Promise.all([importSessionsBeforeBilling(), importSessionsBeforeBilling()])
+  await vi.advanceTimersByTimeAsync(500)
+  await both
+  expect(mocks.session.scanSessions).toHaveBeenCalledTimes(2)
 })
