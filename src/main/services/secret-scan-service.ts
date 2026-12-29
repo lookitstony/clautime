@@ -701,15 +701,20 @@ function secretRanges(
   if (!strings) {
     eachMatch(line, (start, end) => void add(start, end))
   } else if (pattern.id.startsWith('custom:')) {
-    // Any pattern the user can write, so never let one reach from one field into another.
+    // Any pattern the user can write, so never let one reach from one field into another, and only
+    // touch text the scan itself matched on the whole line.
+    const inside: Array<{ start: number; end: number; isKey: boolean }> = []
     for (const text of strings) {
-      eachMatch(
-        line.slice(text.start, text.end),
-        (start, end) => void add(text.start + start, text.start + end)
-      )
+      eachMatch(line.slice(text.start, text.end), (start, end) => {
+        inside.push({ start: text.start + start, end: text.start + end, isKey: text.isKey })
+      })
     }
     eachMatch(line, (start, end) => {
-      if (!ranges.some((range) => range.start < end && start < range.end)) complete = false
+      const parts = inside.filter((part) => start <= part.start && part.end <= end)
+      const reachesValue = strings.some((t) => !t.isKey && t.start < end && start < t.end)
+      // Replacing only a field's name would hide the secret in its value from later scans.
+      if (!parts.length || (reachesValue && parts.every((part) => part.isKey))) complete = false
+      else for (const part of parts) add(part.start, part.end)
     })
   } else {
     // Built-in patterns may start at the key that names the secret; the secret is the value.
@@ -719,6 +724,12 @@ function secretRanges(
       if (!target) {
         complete = false
         return
+      }
+      if (pattern.id === 'private-key') {
+        // A key can be stored as a list of lines; every one of them is part of the secret.
+        for (const text of touched) {
+          if (!text.isKey) add(Math.max(start, text.start), Math.min(end, text.end))
+        }
       }
       return Math.max(add(Math.max(start, target.start), Math.min(end, target.end)), start + 1)
     })
@@ -784,14 +795,18 @@ function redactContent(
       typeRows,
       ...rangesOf(type)
     }))
-    for (;;) {
-      const i = waiting.findIndex(({ ranges }) =>
-        ranges.some((r) => merged.some((m) => m.start < r.end && r.start < m.end))
-      )
-      if (i < 0) break
-      const [{ typeRows, ranges, complete }] = waiting.splice(i, 1)
-      merged = mergeRanges([...merged, ...ranges])
-      if (complete) rows.push(...typeRows)
+    const touches = (r: Range): boolean => merged.some((m) => m.start < r.end && r.start < m.end)
+    for (let grew = true; grew; ) {
+      grew = false
+      for (const other of waiting) {
+        const overlapping = other.ranges.filter(touches)
+        if (!overlapping.length) continue
+        // Only the matches that overlap; the rest of the line was not asked for.
+        other.ranges = other.ranges.filter((range) => !overlapping.includes(range))
+        merged = mergeRanges([...merged, ...overlapping])
+        if (!other.ranges.length && other.complete) rows.push(...other.typeRows)
+        grew = true
+      }
     }
     let result = ''
     let end = 0

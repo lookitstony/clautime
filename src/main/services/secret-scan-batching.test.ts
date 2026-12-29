@@ -480,9 +480,52 @@ it('replaces every copy of a secret a greedy pattern runs over', async () => {
 })
 
 it('replaces a secret used as a key', async () => {
-  const after = await redactJson({ 'zz-1': 'ok', t: 'kept' }, 'zz-.*')
-  expect(JSON.stringify(after)).not.toContain('zz-1')
+  expect(await redactJson({ 'zz-1': 'ok', t: 'kept' }, 'zz-[0-9]+')).toEqual({
+    '[C]': 'ok',
+    t: 'kept'
+  })
+})
+
+it('does not hide a secret by replacing only the name of its field', async () => {
+  const data = { api_secret: 'hunter2value' }
+  expect(await redactJson(data, 'api_secret.*')).toEqual(data)
+  expect(open()).toBe(1)
+})
+
+it('replaces only text the scan matched', async () => {
+  const id = '0a1b2c3d-1111-2222-3333-444455556666'
+  const source = '(?<!uuid":")[0-9a-f]{8}-[0-9a-f-]{27}'
+  expect(await redactJson({ uuid: id, text: `id ${id}` }, source)).toEqual({
+    uuid: id,
+    text: 'id [C]'
+  })
+})
+
+it('removes a private key stored as a list of lines', async () => {
+  const lines = ['-----BEGIN PRIVATE KEY-----', 'MIIEabc123'.repeat(6), '-----END PRIVATE KEY-----']
+  const after = await redactJson({ lines, t: 'kept' })
+  expect(JSON.stringify(after)).not.toContain('MIIE')
   expect(after.t).toBe('kept')
+})
+
+it('leaves unrelated matches on the line when one secret is clicked', async () => {
+  const file = join(dir, 'a.jsonl')
+  const other = 'CSRF_TOKEN=abcdefghijklmnopqrst1234'
+  await writeFile(file, JSON.stringify({ text: `GITHUB_TOKEN=${GITHUB} and ${other}` }))
+  await scanWithRealState(file)
+  const pat = db
+    .select()
+    .from(secretFindings)
+    .all()
+    .find((row) => /github/.test(row.secretType))!
+  await secretScanService.redactFinding(pat.id)
+  const text = await readFile(file, 'utf-8')
+  expect(text).not.toContain(GITHUB)
+  expect(text).toContain(other)
+  expect(open()).toBeGreaterThan(0)
+  await secretScanService.redactFindings()
+  expect(await readFile(file, 'utf-8')).not.toContain('abcdefghijklmnopqrst1234')
+  expect(open()).toBe(0)
 })
 
 it('keeps a finding open while one of its matches is still on the line', async () => {
