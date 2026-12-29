@@ -971,6 +971,7 @@ describe('sessionService', () => {
           return null
         })
         expect((await scan()).unreadable).toEqual([file])
+        expect((await sessionService.scanAndRebuild()).unreadable).toEqual([file])
       })
       it('reports a file it cannot check for changes', async () => {
         mockStat.mockRejectedValue(fail('EPERM'))

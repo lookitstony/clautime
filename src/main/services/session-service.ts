@@ -876,9 +876,9 @@ export const sessionService = {
     this._scanInProgress = true
     try {
       // Scan first to capture latest JSONL data
-      await this._doScan()
+      const { unreadable, damaged } = await this._doScan()
       // Then rebuild from raw messages with new idle timeout
-      return this._doRebuild()
+      return { ...this._doRebuild(), unreadable, damaged }
     } finally {
       this._scanInProgress = false
     }

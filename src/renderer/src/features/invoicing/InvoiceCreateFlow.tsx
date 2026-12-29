@@ -1,5 +1,5 @@
 import { SharedInvoiceCoverage } from './SharedInvoiceCoverage'
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { ArrowLeft, Sparkles, Plus, Trash2, Send, LoaderCircle } from 'lucide-react'
@@ -201,18 +201,17 @@ export function InvoiceCreateFlow({
   /** What the session import couldn't read, while asking whether to bill without it. */
   const [unreadable, setUnreadable] = useState<string | null>(null)
 
-  // Generated lines belong to one client and period; they must not be sent under another.
-  const lineItemsRef = useRef(lineItems)
-  lineItemsRef.current = lineItems
-  const clearGenerated = useCallback((): void => {
-    if (!lineItemsRef.current.some((item) => item.sessionIds.length > 0)) return
-    setLineItems((prev) => prev.filter((item) => item.sessionIds.length === 0))
-    setMemo('')
-    setMemoSource(undefined)
-  }, [])
   const selection = `${selectedClientId}|${selectedProjectId}|${startDate}|${endDate}`
   const selectionRef = useRef(selection)
   selectionRef.current = selection
+  const generatedMemoRef = useRef('')
+
+  // Generated lines belong to one client and period; they must not be sent under another.
+  useEffect(() => {
+    setLineItems((prev) => prev.filter((item) => item.sessionIds.length === 0))
+    setMemo((prev) => (prev === generatedMemoRef.current ? '' : prev))
+    setMemoSource(undefined)
+  }, [selection])
 
   const doGenerate = useCallback(
     async (allowUnreadable = false) => {
@@ -255,7 +254,10 @@ export function InvoiceCreateFlow({
         billedRanges: item.billedRanges
       }))
       setLineItems(items)
-      if (generatedMemo) setMemo(generatedMemo)
+      if (generatedMemo) {
+        setMemo(generatedMemo)
+        generatedMemoRef.current = generatedMemo
+      }
       setMemoSource(generatedMemo && 'memoSource' in result ? result.memoSource : undefined)
       toast.success(`Generated ${items.length} line item${items.length > 1 ? 's' : ''}`)
       return items
@@ -481,7 +483,6 @@ export function InvoiceCreateFlow({
         const end = calendarDayStart(now.getFullYear(), now.getMonth(), 0, timeZone)
         setStartDate(calendarDateKey(start, timeZone))
         setEndDate(calendarDateKey(end, timeZone))
-        clearGenerated()
         return
       }
 
@@ -490,9 +491,8 @@ export function InvoiceCreateFlow({
       const range = getDateRangeForPreset(mapped, weekStartDay, timeZone)
       setStartDate(calendarDateKey(range.startDate, timeZone))
       setEndDate(calendarDateKey(range.endDate, timeZone))
-      clearGenerated()
     },
-    [weekStartDay, timeZone, workspacePolicy.isPending, workspacePolicy.isError, clearGenerated]
+    [weekStartDay, timeZone, workspacePolicy.isPending, workspacePolicy.isError]
   )
 
   return (
@@ -595,7 +595,6 @@ export function InvoiceCreateFlow({
             onChange={(e) => {
               setSelectedClientId(e.target.value ? Number(e.target.value) : null)
               setSelectedProjectId(null)
-              clearGenerated()
             }}
             className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
           >
@@ -617,7 +616,6 @@ export function InvoiceCreateFlow({
               value={selectedProjectId ?? ''}
               onChange={(e) => {
                 setSelectedProjectId(e.target.value ? Number(e.target.value) : null)
-                clearGenerated()
               }}
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             >
@@ -641,7 +639,6 @@ export function InvoiceCreateFlow({
               value={startDate}
               onChange={(e) => {
                 setStartDate(e.target.value)
-                clearGenerated()
               }}
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             />
@@ -655,7 +652,6 @@ export function InvoiceCreateFlow({
               value={endDate}
               onChange={(e) => {
                 setEndDate(e.target.value)
-                clearGenerated()
               }}
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             />

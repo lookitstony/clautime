@@ -18,7 +18,10 @@ export function reportScanErrors(errors?: SessionScanError[]): boolean {
 /** Warn when a scan had to leave files out, so it doesn't look like a complete one. */
 export function warnUnread({ unreadable = [], damaged = [] }: ScanResult): void {
   const count = unreadable.length + damaged.length
-  if (count === 0) return
+  if (count === 0) {
+    toast.dismiss('session-unread-files')
+    return
+  }
   toast.warning(`${count} session file(s) or folder(s) couldn't be read. Hours may be missing.`, {
     id: 'session-unread-files',
     description: 'Close anything that may be using them, then scan again.',
