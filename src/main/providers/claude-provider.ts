@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { noteUnreadable } from '../parsers/read-failures'
+import { noteMissingFolder } from '../parsers/read-failures'
 import { discoverSessionFiles, parseSessionFile } from '../parsers'
 import { getClaudeConfigDirs } from '../services/discovery-service'
 import { settingsService } from '../services/settings-service'
@@ -16,7 +16,7 @@ async function resolveDirs(rootOverride?: string): Promise<string[]> {
   const chosen = settingsService.getSetting('claude_dir')
   // Unlike a default folder, one chosen in Settings is expected to be there (e.g. an unplugged drive).
   if (!rootOverride && chosen && !existsSync(join(chosen, 'projects')))
-    noteUnreadable(join(chosen, 'projects'), new Error('The chosen Claude folder is missing'))
+    noteMissingFolder(join(chosen, 'projects'))
   const override = rootOverride ?? chosen ?? undefined
   return override ? [override] : getClaudeConfigDirs()
 }

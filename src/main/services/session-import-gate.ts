@@ -25,6 +25,9 @@ export async function waitForRunningScan(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS))
 }
 
+/** What the last refusal told the user about: all that billing anyway may leave out. */
+let lastReported = new Set<string>()
+
 const ACCEPTED_KEY = 'accepted_damaged_files'
 
 /** Identifies one state of a damaged file, so it is asked about again if it changes. */
@@ -40,8 +43,8 @@ function damagedFileId(path: string): string {
  * Finish importing session activity before anything is billed from it. Waits out a scan already
  * running (e.g. the startup import), then runs a full one so work not yet picked up is included.
  * A failed import throws: billing must stop rather than use partial hours. So do files that couldn't
- * be read, unless the user chose to bill without them. That choice is remembered for damaged files,
- * which trying again can't fix, but never for locked ones.
+ * be read, unless the user was told about them and chose to bill without them. That choice is
+ * remembered for damaged files, which trying again can't fix, but never for locked ones.
  */
 export async function importSessionsBeforeBilling(allowUnreadable = false): Promise<void> {
   // No await between the check and the scan: a scan that finds another running does nothing.
@@ -52,7 +55,8 @@ export async function importSessionsBeforeBilling(allowUnreadable = false): Prom
   clientProjectService.attributeSessions()
   const accepted: string[] = JSON.parse(settingsService.getSetting(ACCEPTED_KEY) ?? '[]')
   const newlyDamaged = damaged.filter((path) => !accepted.includes(damagedFileId(path)))
-  if (allowUnreadable) {
+  const missing = [...unreadable, ...newlyDamaged]
+  if (allowUnreadable && missing.every((path) => lastReported.has(path))) {
     if (newlyDamaged.length > 0)
       settingsService.setSetting(
         ACCEPTED_KEY,
@@ -60,8 +64,8 @@ export async function importSessionsBeforeBilling(allowUnreadable = false): Prom
       )
     return
   }
-  const missing = [...unreadable, ...newlyDamaged]
   if (missing.length > 0) {
+    lastReported = new Set(missing)
     const more = missing.length > 3 ? ` and ${missing.length - 3} more` : ''
     throw new AppError(
       'SESSIONS_UNREADABLE',

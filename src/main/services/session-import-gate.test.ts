@@ -56,6 +56,9 @@ it('refuses to bill while a session file cannot be read, unless told to', async 
   })
   expect(mocks.attributeSessions).toHaveBeenCalledTimes(1)
   await expect(importSessionsBeforeBilling(true)).resolves.toBeUndefined()
+  // A file the user was not told about is never left out.
+  mocks.session.scanSessions.mockResolvedValue({ unreadable: ['a', 'new'] })
+  await expect(importSessionsBeforeBilling(true)).rejects.toThrow('new')
 })
 
 it('scans for each of two requests made at once', async () => {

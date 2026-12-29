@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -10,7 +10,7 @@ vi.mock('node:fs/promises', async (original) => {
   const guard =
     (read: (path: string, ...rest: unknown[]) => Promise<unknown>) =>
     async (path: string, ...rest: unknown[]) => {
-      if (locked.has(path)) throw Object.assign(new Error('locked'), { code: 'EPERM' })
+      if (locked.has(path)) throw Object.assign(new Error('locked'), { code: 'EPERM', errno: -1 })
       return read(path, ...rest)
     }
   return { ...fs, readdir: guard(fs.readdir as never), readFile: guard(fs.readFile as never) }
@@ -81,6 +81,8 @@ it('reports Claude subagent files it cannot read', async () => {
 
 it('reports a cut-off Gemini file, and a project marker until it can be read', async () => {
   const cut = write(['p', 'chats', 'session-1.json'], '{"messages": [')
+  expect(await failures(() => parseGeminiSessionFile(cut))).toEqual([cut])
+  utimesSync(cut, 1, 1)
   expect(await damage(() => parseGeminiSessionFile(cut))).toEqual([cut])
   const chat = write(
     ['p', 'chats', 'session-2.json'],
@@ -100,6 +102,7 @@ it('reports OpenCode messages it cannot read, but not a session without any', as
   const session = write(['session', 'p', 'ses_1.json'], '{"id":"ses_1","directory":"/x"}')
   expect(await failures(() => parseOpencodeSessionFile(session))).toEqual([])
   const message = write(['message', 'ses_1', 'msg_1.json'], '{')
+  utimesSync(message, 1, 1)
   expect(await damage(() => parseOpencodeSessionFile(session))).toEqual([message])
   locked.add(join(root, 'message', 'ses_1'))
   expect(await failures(() => parseOpencodeSessionFile(session))).toEqual([
@@ -110,5 +113,16 @@ it('reports OpenCode messages it cannot read, but not a session without any', as
 it('reports a chosen OpenCode folder that is missing', async () => {
   vi.stubEnv('OPENCODE_DATA_DIR', join(root, 'gone'))
   expect(await failures(() => discoverOpencodeSessionFiles())).toEqual([join(root, 'gone')])
+  vi.stubEnv('OPENCODE_DATA_DIR', `${root},${join(root, 'gone')}`)
+  expect(await failures(() => discoverOpencodeSessionFiles())).toEqual([])
   vi.unstubAllEnvs()
+})
+
+it('treats content a parser cannot handle as damaged, not locked', async () => {
+  const main = write(['p', 's.jsonl'], JSON.stringify({ type: 'user', sessionId: 's' }) + '\n')
+  const line = { type: 'assistant', message: { content: [null] } }
+  const sub = write(['p', 's', 'subagents', 'a.jsonl'], JSON.stringify(line) + '\n')
+  const { data, damaged } = await collectUnreadable(() => parseSessionFile(main))
+  expect(damaged).toEqual([sub])
+  expect(data?.messages).toHaveLength(1)
 })

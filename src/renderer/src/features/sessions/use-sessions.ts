@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { reportScanErrors } from '@/lib/scan-errors'
+import { reportScanErrors, warnUnread } from '@/lib/scan-errors'
 import type {
   Session,
   SessionDirectory,
@@ -214,6 +214,7 @@ export function useScanSessions() {
       setTimeout(() => {
         queryClient.invalidateQueries({ queryKey: ['git'] })
       }, 3000)
+      warnUnread(result)
       if (reportScanErrors(result.errors)) return
       const parts: string[] = [`${result.newSessions} sessions found`]
       if (result.attributedCount > 0) {

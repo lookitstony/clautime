@@ -3,7 +3,7 @@ import { parseSessionFile } from '../parsers/session-parser'
 import { parseCodexSessionFile } from '../parsers/codex-parser'
 import { parseGeminiSessionFile } from '../parsers/gemini-parser'
 import { parseOpencodeSessionFile } from '../parsers/opencode-parser'
-import { collectUnreadable, type ReadFailures } from '../parsers/read-failures'
+import { collectUnreadable, noteUnreadable, type ReadFailures } from '../parsers/read-failures'
 import type { ParsedSessionData } from '../parsers/types'
 import type { SessionTool } from '../../shared/types/session'
 
@@ -41,15 +41,16 @@ const parserFor: Record<
 parentPort?.on('message', async (req: ParseWorkRequest) => {
   const results: ParseOutcome[] = []
   for (const entry of req.entries) {
-    try {
-      results.push(
-        await collectUnreadable(() =>
-          parserFor[entry.providerId](entry.path, { offsets: req.offsets })
-        )
-      )
-    } catch {
-      results.push({ data: null, unreadable: [entry.path], damaged: [] })
-    }
+    results.push(
+      await collectUnreadable(async () => {
+        try {
+          return await parserFor[entry.providerId](entry.path, { offsets: req.offsets })
+        } catch (err) {
+          noteUnreadable(entry.path, err)
+          return null
+        }
+      })
+    )
   }
   const response: ParseWorkResponse = { results }
   parentPort?.postMessage(response)

@@ -951,7 +951,7 @@ describe('sessionService', () => {
 
     describe('files that cannot be read', () => {
       const file = '/home/user/.claude/projects/test/locked.jsonl'
-      const fail = (code: string): Error => Object.assign(new Error(code), { code })
+      const fail = (code: string): Error => Object.assign(new Error(code), { code, errno: -1 })
       const parsed = (): ParsedSessionData =>
         makeParsedSession(file, [
           makeMessage('2026-03-04T10:00:00Z'),
@@ -1011,7 +1011,7 @@ describe('sessionService', () => {
       })
       it('imports what it can of a damaged file and keeps reporting it', async () => {
         mockParseFile.mockImplementation(async () => {
-          noteUnreadable('/message.json', new SyntaxError('cut off'))
+          noteUnreadable('/message.json', new TypeError('broken'))
           return parsed()
         })
         expect(await scan()).toMatchObject({ newSessions: 1, damaged: ['/message.json'] })

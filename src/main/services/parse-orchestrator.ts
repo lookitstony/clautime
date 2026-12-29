@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import log from 'electron-log/main.js'
 import { providerRegistry } from '../providers'
-import { collectUnreadable } from '../parsers/read-failures'
+import { collectUnreadable, noteUnreadable } from '../parsers/read-failures'
 import type { SessionTool } from '../../shared/types/session'
 import type { ParseOutcome, ParseWorkRequest, ParseWorkResponse } from '../workers/parse-worker'
 
@@ -29,16 +29,17 @@ async function parseInline(
 ): Promise<ParseOutcome[]> {
   const results: ParseOutcome[] = []
   for (const entry of entries) {
-    try {
-      results.push(
-        await collectUnreadable(() =>
-          parserById(entry.providerId).parseFile(entry.path, { offsets })
-        )
-      )
-    } catch (err) {
-      log.warn(`Parse failed for ${entry.path}:`, err)
-      results.push({ data: null, unreadable: [entry.path], damaged: [] })
-    }
+    results.push(
+      await collectUnreadable(async () => {
+        try {
+          return await parserById(entry.providerId).parseFile(entry.path, { offsets })
+        } catch (err) {
+          log.warn(`Parse failed for ${entry.path}:`, err)
+          noteUnreadable(entry.path, err)
+          return null
+        }
+      })
+    )
   }
   return results
 }

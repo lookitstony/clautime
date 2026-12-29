@@ -3,7 +3,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import log from 'electron-log'
-import { noteUnreadable } from './read-failures'
+import { noteMissingFolder, noteUnreadable } from './read-failures'
 import type { ParsedSessionData, ParsedMessage, TokenUsage } from './types'
 import { OpencodeIdentityCapture } from './opencode-activity-identity'
 
@@ -54,9 +54,8 @@ export function getOpencodeStorageDir(): string {
 export async function discoverOpencodeSessionFiles(storageDir?: string): Promise<string[]> {
   const root = storageDir ?? getOpencodeStorageDir()
   const sessionRoot = join(root, 'session')
-  const chosen = process.env.OPENCODE_DATA_DIR?.trim()
-  if (!storageDir && chosen && !existsSync(chosen))
-    noteUnreadable(chosen, new Error('The chosen OpenCode folder is missing'))
+  const chosen = process.env.OPENCODE_DATA_DIR?.split(',')[0]?.trim()
+  if (!storageDir && chosen && !existsSync(chosen)) noteMissingFolder(chosen)
   const files: string[] = []
 
   let projectDirs: import('node:fs').Dirent<string>[]
