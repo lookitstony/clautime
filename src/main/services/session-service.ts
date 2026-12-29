@@ -9,7 +9,7 @@ import {
   mappedSessionObservedHeads,
   journalMappedSplitCopies
 } from './folder-sync-session-local'
-import { stat } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import { setImmediate as yieldToMainLoop } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import { join, basename, dirname, sep } from 'node:path'
@@ -108,23 +108,41 @@ const DEFAULT_IDLE_TIMEOUT_MINUTES = 15
 async function discoverFilesByProvider(
   claudeDirOverride?: string,
   projectFilter?: string[]
-): Promise<{ id: SessionTool; files: string[] }[]> {
+): Promise<{ id: SessionTool; files: string[]; failed: boolean }[]> {
   return Promise.all(
-    enabledProviders().map(async (p) => ({
-      id: p.id,
+    enabledProviders().map(async (p) => {
       // Isolate each provider: one provider's discovery throwing must not fail
       // the whole multi-provider scan (the others still have work to do).
-      files: await p
-        .discoverFiles({
+      try {
+        const files = await p.discoverFiles({
           rootOverride: p.id === 'claude' ? claudeDirOverride : undefined,
           projectFilter
         })
-        .catch((err) => {
-          log.warn(`Discovery failed for provider ${p.id}:`, err)
-          return [] as string[]
-        })
-    }))
+        return { id: p.id, files, failed: false }
+      } catch (err) {
+        log.warn(`Discovery failed for provider ${p.id}:`, err)
+        return { id: p.id, files: [], failed: true }
+      }
+    })
   )
+}
+
+const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException)?.code === 'ENOENT'
+
+/** False when a file exists but can't be read to its end, e.g. another program has it locked. */
+async function canRead(filePath: string): Promise<boolean> {
+  try {
+    const file = await open(filePath, 'r')
+    try {
+      const buffer = Buffer.alloc(1024 * 1024)
+      while ((await file.read(buffer, 0, buffer.length, null)).bytesRead > 0);
+    } finally {
+      await file.close()
+    }
+    return true
+  } catch (err) {
+    return isMissing(err)
+  }
 }
 
 /**
@@ -474,7 +492,16 @@ export const sessionService = {
 
     // 2. Filter to only new/changed files (also collects file mtimes, sizes,
     // and the per-file consumed byte offsets for incremental parsing)
-    const { files: filesToProcess, mtimes, fileSizes, offsets } = await filterChangedFiles(allFiles)
+    const {
+      files: filesToProcess,
+      mtimes,
+      fileSizes,
+      offsets,
+      unreadable
+    } = await filterChangedFiles(allFiles)
+    for (const provider of perProvider) {
+      if (provider.failed) unreadable.push(`all ${provider.id} sessions`)
+    }
     log.info(`${filesToProcess.length} files need processing (new or changed)`)
 
     if (filesToProcess.length === 0) {
@@ -490,17 +517,24 @@ export const sessionService = {
         totalFiles: allFiles.length,
         durationMs,
         attributedCount: 0,
-        ...(errors.length > 0 ? { errors } : {})
+        ...(errors.length > 0 ? { errors } : {}),
+        ...(unreadable.length > 0 ? { unreadable } : {})
       }
     }
 
     // 3. Parse changed files — off the main thread, and only appended bytes
     // for files whose consumed offset is known
     const db = getDb()
-    const parseResults = await parseSessionFiles(
-      filesToProcess.map((path) => ({ path, providerId: providerForFile(path).id })),
-      offsets
-    )
+    const entries = filesToProcess.map((path) => ({ path, providerId: providerForFile(path).id }))
+    const parseResults = await parseSessionFiles(entries, offsets)
+    // No result means either nothing to bill in the file or that it couldn't be read just then.
+    for (const [i, entry] of entries.entries()) {
+      if (parseResults[i]) continue
+      if (await canRead(entry.path)) {
+        parseResults[i] = (await parseSessionFiles([entry], offsets))[0]
+      } else unreadable.push(entry.path)
+    }
+    if (unreadable.length > 0) log.warn('Could not read during scan:', unreadable)
     const parsedSessions: ParsedSessionData[] = []
     for (const p of parseResults) {
       if (!p) continue
@@ -608,7 +642,8 @@ export const sessionService = {
       totalFiles: allFiles.length,
       durationMs,
       attributedCount: 0,
-      ...(errors.length > 0 ? { errors } : {})
+      ...(errors.length > 0 ? { errors } : {}),
+      ...(unreadable.length > 0 ? { unreadable } : {})
     }
   },
 
@@ -2092,9 +2127,11 @@ async function filterChangedFiles(filePaths: string[]): Promise<{
   mtimes: Map<string, string>
   fileSizes: Map<string, number>
   offsets: Record<string, number>
+  unreadable: string[]
 }> {
   const db = getDb()
   const files: string[] = []
+  const unreadable: string[] = []
   const mtimes = new Map<string, string>()
   const fileSizes = new Map<string, number>()
 
@@ -2135,8 +2172,9 @@ async function filterChangedFiles(filePaths: string[]): Promise<{
       }
     } catch (err) {
       log.warn(`Cannot stat file ${filePath}, skipping:`, err)
+      if (!isMissing(err)) unreadable.push(filePath)
     }
   }
 
-  return { files, mtimes, fileSizes, offsets }
+  return { files, mtimes, fileSizes, offsets, unreadable }
 }

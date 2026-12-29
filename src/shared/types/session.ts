@@ -81,6 +81,8 @@ export interface ScanResult {
   attributedCount: number
   /** Files whose saved history needs reconciliation; other files were committed. */
   errors?: SessionScanError[]
+  /** Files, or whole providers, that could not be read: their work is missing from this scan. */
+  unreadable?: string[]
 }
 
 export interface SessionScanError {

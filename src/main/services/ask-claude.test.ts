@@ -6,7 +6,12 @@ vi.mock('electron-log/main.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }))
 
-beforeEach(() => vi.useFakeTimers())
+let clock = Date.now()
+beforeEach(() => {
+  vi.useFakeTimers()
+  // Start each test after any pause the previous one caused.
+  vi.setSystemTime((clock += 3_600_000))
+})
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -57,4 +62,16 @@ it('waits as long as a rate limit asks', async () => {
   expect(fetchMock).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(200)
   expect(await result).toBe('Done.')
+})
+
+it('skips other requests for a minute after giving up, then tries again', async () => {
+  await ask(() => status(503))
+  expect(await ask(good)).toEqual({ text: null, calls: 0 })
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(await ask(good)).toEqual({ text: 'Done.', calls: 1 })
+})
+
+it('keeps asking after a rejected request', async () => {
+  await ask(() => status(400))
+  expect(await ask(good)).toEqual({ text: 'Done.', calls: 1 })
 })

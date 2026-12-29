@@ -37,3 +37,11 @@ it('requires a whole, non-zero number of days and a reason', () => {
   for (const bad of [{ days: 0 }, { days: 1.5 }, { days: NaN }, { days: 400 }, { reason: '  ' }])
     expect(isValidDateShift({ ...shift, ...bad })).toBe(false)
 })
+
+it.each([
+  { start: '', end: '2026-12-20' },
+  { start: '2026-12-14', end: '' }
+])('leaves the text alone while a date is empty', (period) => {
+  const text = { descriptions: ['12/14/26 work'], memo: 'Memo' }
+  expect(applyDateShift(text, { days: 7, reason: 'r', disclosed: true }, period, [])).toEqual(text)
+})

@@ -15,6 +15,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.resetAllMocks()
   mocks.session._scanInProgress = false
+  mocks.session.scanSessions.mockResolvedValue({})
 })
 afterEach(() => vi.useRealTimers())
 
@@ -38,4 +39,9 @@ it('stays blocked while an import runs, then imports the rest and attributes it'
 it('refuses to continue when the import fails', async () => {
   mocks.session.scanSessions.mockRejectedValue(new Error('scan failed'))
   await expect(importSessionsBeforeBilling()).rejects.toThrow('scan failed')
+})
+
+it('refuses to bill while a session file cannot be read', async () => {
+  mocks.session.scanSessions.mockResolvedValue({ unreadable: ['a', 'b', 'c', 'd'] })
+  await expect(importSessionsBeforeBilling()).rejects.toThrow("couldn't read: a, b, c and 1 more")
 })

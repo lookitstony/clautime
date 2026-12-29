@@ -80,7 +80,9 @@ vi.mock('../providers', () => {
 
 // Mock fs/promises stat
 const mockStat = vi.fn()
+const mockOpen = vi.fn()
 vi.mock('node:fs/promises', () => ({
+  open: (...args: unknown[]) => mockOpen(...(args as [])),
   stat: (...args: unknown[]) => mockStat(...(args as []))
 }))
 
@@ -945,6 +947,51 @@ describe('sessionService', () => {
 
       const result = await sessionService.scanSessions('/home/user/.claude')
       expect(result.newSessions).toBe(2)
+    })
+
+    describe('files that cannot be read', () => {
+      const file = '/home/user/.claude/projects/test/locked.jsonl'
+      const fail = (code: string): Error => Object.assign(new Error(code), { code })
+      const readable = { read: async () => ({ bytesRead: 0 }), close: async () => {} }
+      beforeEach(() => {
+        mockDiscoverFiles.mockResolvedValue([file])
+        mockStat.mockResolvedValue({ mtime: new Date('2026-03-04T12:00:00Z'), size: 10 })
+        mockParseFile.mockReset().mockResolvedValue(null)
+        mockOpen.mockReset().mockResolvedValue(readable)
+      })
+      const scan = async (): Promise<string[] | undefined> =>
+        (await sessionService.scanSessions('/home/user/.claude')).unreadable
+
+      it('reports a locked file', async () => {
+        mockOpen.mockRejectedValue(fail('EBUSY'))
+        expect(await scan()).toEqual([file])
+      })
+      it('reports a file it cannot check for changes', async () => {
+        mockStat.mockRejectedValue(fail('EPERM'))
+        expect(await scan()).toEqual([file])
+      })
+      it('reports a provider whose files cannot be listed', async () => {
+        mockDiscoverFiles.mockRejectedValue(fail('EACCES'))
+        expect(await scan()).toEqual(['all claude sessions'])
+      })
+      it('ignores a file with nothing in it, or deleted meanwhile', async () => {
+        expect(await scan()).toBeUndefined()
+        mockOpen.mockRejectedValue(fail('ENOENT'))
+        expect(await scan()).toBeUndefined()
+      })
+      it('imports a file that was only locked for a moment', async () => {
+        mockParseFile
+          .mockResolvedValueOnce(null)
+          .mockResolvedValue(
+            makeParsedSession(file, [
+              makeMessage('2026-03-04T10:00:00Z'),
+              makeMessage('2026-03-04T10:05:00Z')
+            ])
+          )
+        const result = await sessionService.scanSessions('/home/user/.claude')
+        expect(result.unreadable).toBeUndefined()
+        expect(result.newSessions).toBe(1)
+      })
     })
 
     it('should handle empty file discovery gracefully', async () => {
