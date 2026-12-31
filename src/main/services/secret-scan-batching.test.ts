@@ -552,10 +552,10 @@ it('leaves a file alone when it changes during redaction', async () => {
   const file = join(dir, 'a.jsonl')
   await writeFile(file, KEY)
   await scanWithRealState(file)
-  const find = secretScanService._patternFinder
-  const spy = vi.spyOn(secretScanService, '_patternFinder').mockImplementation(() => {
+  const patterns = secretScanService._patterns
+  const spy = vi.spyOn(secretScanService, '_patterns').mockImplementation(() => {
     appendFileSync(file, '\nnew message')
-    return find.call(secretScanService)
+    return patterns.call(secretScanService)
   })
   expect(await secretScanService.redactFindings()).toBe(0)
   spy.mockRestore()
