@@ -6,6 +6,7 @@ import Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import log from 'electron-log/main.js'
+import { configureConnection } from './connection'
 import * as sessionsSchema from './schema/sessions'
 import * as providerOperationsSchema from './schema/provider-operations'
 import * as folderSyncSchema from './schema/folder-sync'
@@ -98,13 +99,13 @@ export function initializeDatabase(): void {
   log.info(`Initializing database at: ${dbPath}`)
 
   sqlite = new Database(dbPath)
-  sqlite.pragma('journal_mode = WAL')
-  // SQLite's default 2 MB cache is far too small for a database that can exceed 2 GB. 64 MB halved
-  // heavy reads. synchronous stays FULL: invoices and manual entries can't be rebuilt after a crash.
-  sqlite.pragma('cache_size = -65536')
-  sqlite.pragma('journal_size_limit = 67108864')
+  configureConnection(sqlite)
 
   db = drizzle(sqlite, { schema })
+  // Most transactions read before they write. If the import worker saved something in between, a
+  // deferred one would fail at once instead of waiting, so take the write lock at the start.
+  const transaction = db.transaction.bind(db) as typeof db.transaction
+  db.transaction = (run, config) => transaction(run, { behavior: 'immediate', ...config })
 
   // Resolve migrations folder — dev uses source path, packaged uses extraResources
   const migrationsFolder = is.dev
@@ -122,6 +123,11 @@ export function getDb(): BetterSQLite3Database<typeof schema> {
     throw new Error('Database not initialized. Call initializeDatabase() first.')
   }
   return db
+}
+
+/** File the database is stored in, for workers that open their own connection. */
+export function getDatabasePath(): string {
+  return sqlite.name
 }
 
 /** Close the database connection. Call on app quit. */

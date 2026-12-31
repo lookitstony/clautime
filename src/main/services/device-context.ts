@@ -7,6 +7,11 @@ export function initializeLocalDevice(localDirectory: string, machineName: strin
   session = createLocalDeviceSession(localDirectory, machineName)
 }
 
+/** Workers share the app's session: creating their own would claim to be another writer. */
+export function shareLocalDeviceSession(shared: ReturnType<typeof createLocalDeviceSession>): void {
+  session = shared
+}
+
 export function getLocalDeviceSession() {
   if (!session) throw new Error('Local device has not been initialized')
   return session

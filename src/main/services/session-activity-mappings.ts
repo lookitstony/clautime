@@ -27,7 +27,10 @@ export function previewSessionActivityAdoption<TSchema extends Record<string, un
   db: BetterSQLite3Database<TSchema>,
   conversationKeys?: readonly string[]
 ) {
-  return db.transaction((tx) => previewWorkspaceHistory(tx, currentPolicy(tx), conversationKeys))
+  // Only reads, so it doesn't have to wait for an import to finish writing.
+  return db.transaction((tx) => previewWorkspaceHistory(tx, currentPolicy(tx), conversationKeys), {
+    behavior: 'deferred'
+  })
 }
 
 /**
