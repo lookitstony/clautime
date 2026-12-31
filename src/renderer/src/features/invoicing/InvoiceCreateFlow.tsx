@@ -1,5 +1,5 @@
 import { SharedInvoiceCoverage } from './SharedInvoiceCoverage'
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { ArrowLeft, Sparkles, Plus, Trash2, Send, LoaderCircle } from 'lucide-react'
@@ -198,42 +198,72 @@ export function InvoiceCreateFlow({
     lineItems.length > 0 &&
     lineItems.every((item) => item.description.trim() && parseFloat(item.amount) > 0)
 
-  const doGenerate = useCallback(async () => {
-    if (!selectedClientId || !startDate || !endDate) return null
-    const r = await window.api.invoice.generateLineItems({
-      clientId: selectedClientId,
-      startDate,
-      endDate,
-      projectId: selectedProjectId ?? undefined
-    })
-    if (!r.success) throw new Error(r.error.message)
-    // Handle both new { lineItems, memo } and legacy array format
-    const result = r.data
-    const generated =
-      'lineItems' in result ? result.lineItems : (result as unknown as GeneratedLineItem[])
-    const generatedMemo = 'memo' in result ? result.memo : null
-    if (generated.length === 0) {
-      toast.info('No billable sessions found for this period')
-      return null
-    }
+  /** What the session import couldn't read, while asking whether to bill without it. */
+  const [unreadable, setUnreadable] = useState<string | null>(null)
 
-    const items: EditableLineItem[] = generated.map((item: GeneratedLineItem) => ({
-      id: nextId++,
-      lineDate: item.lineDate,
-      description: item.description,
-      descriptionSource: item.descriptionSource,
-      hours: (item.durationMinutes / 60).toFixed(2),
-      amount: (item.amountCents / 100).toFixed(2),
-      durationMinutes: item.durationMinutes,
-      sessionIds: item.sessionIds,
-      billedRanges: item.billedRanges
-    }))
-    setLineItems(items)
-    if (generatedMemo) setMemo(generatedMemo)
-    setMemoSource(generatedMemo && 'memoSource' in result ? result.memoSource : undefined)
-    toast.success(`Generated ${items.length} line item${items.length > 1 ? 's' : ''}`)
-    return items
-  }, [selectedClientId, selectedProjectId, startDate, endDate])
+  const selection = `${selectedClientId}|${selectedProjectId}|${startDate}|${endDate}`
+  const selectionRef = useRef(selection)
+  selectionRef.current = selection
+  const generatedMemoRef = useRef('')
+
+  // Generated lines belong to one client and period; they must not be sent under another.
+  useEffect(() => {
+    setLineItems((prev) => prev.filter((item) => item.sessionIds.length === 0))
+    setMemo((prev) => (prev === generatedMemoRef.current ? '' : prev))
+    setMemoSource(undefined)
+  }, [selection])
+
+  const doGenerate = useCallback(
+    async (allowUnreadable = false) => {
+      if (!selectedClientId || !startDate || !endDate) return null
+      const r = await window.api.invoice.generateLineItems({
+        clientId: selectedClientId,
+        startDate,
+        endDate,
+        projectId: selectedProjectId ?? undefined,
+        allowUnreadable
+      })
+      if (selectionRef.current !== selection) {
+        toast.info('The client or period changed. Generate the line items again.')
+        return null
+      }
+      if (!r.success && r.error.code === 'SESSIONS_UNREADABLE') {
+        setUnreadable(r.error.message)
+        return null
+      }
+      if (!r.success) throw new Error(r.error.message)
+      // Handle both new { lineItems, memo } and legacy array format
+      const result = r.data
+      const generated =
+        'lineItems' in result ? result.lineItems : (result as unknown as GeneratedLineItem[])
+      const generatedMemo = 'memo' in result ? result.memo : null
+      if (generated.length === 0) {
+        toast.info('No billable sessions found for this period')
+        return null
+      }
+
+      const items: EditableLineItem[] = generated.map((item: GeneratedLineItem) => ({
+        id: nextId++,
+        lineDate: item.lineDate,
+        description: item.description,
+        descriptionSource: item.descriptionSource,
+        hours: (item.durationMinutes / 60).toFixed(2),
+        amount: (item.amountCents / 100).toFixed(2),
+        durationMinutes: item.durationMinutes,
+        sessionIds: item.sessionIds,
+        billedRanges: item.billedRanges
+      }))
+      setLineItems(items)
+      if (generatedMemo) {
+        setMemo(generatedMemo)
+        generatedMemoRef.current = generatedMemo
+      }
+      setMemoSource(generatedMemo && 'memoSource' in result ? result.memoSource : undefined)
+      toast.success(`Generated ${items.length} line item${items.length > 1 ? 's' : ''}`)
+      return items
+    },
+    [selectedClientId, selectedProjectId, startDate, endDate, selection]
+  )
 
   // Keep a ref so the mutation always calls the latest doGenerate
   const doGenerateRef = useRef(doGenerate)
@@ -262,17 +292,18 @@ export function InvoiceCreateFlow({
   })
 
   const [isGenerating, setIsGenerating] = useState(false)
-  const handleOverlapContinue = useCallback(async () => {
+  const generateNow = async (allowUnreadable = false): Promise<void> => {
     setShowOverlapWarning(false)
+    setUnreadable(null)
     setIsGenerating(true)
     try {
-      await doGenerate()
+      await doGenerate(allowUnreadable)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Generation failed')
     } finally {
       setIsGenerating(false)
     }
-  }, [doGenerate])
+  }
 
   // A ClauTime draft in the way (e.g. one deleted only locally) can be deleted from Stripe too,
   // which releases its time for this invoice.
@@ -583,7 +614,9 @@ export function InvoiceCreateFlow({
             </label>
             <select
               value={selectedProjectId ?? ''}
-              onChange={(e) => setSelectedProjectId(e.target.value ? Number(e.target.value) : null)}
+              onChange={(e) => {
+                setSelectedProjectId(e.target.value ? Number(e.target.value) : null)
+              }}
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             >
               <option value="">All projects</option>
@@ -604,7 +637,9 @@ export function InvoiceCreateFlow({
             <input
               type="date"
               value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
+              onChange={(e) => {
+                setStartDate(e.target.value)
+              }}
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             />
           </div>
@@ -615,7 +650,9 @@ export function InvoiceCreateFlow({
             <input
               type="date"
               value={endDate}
-              onChange={(e) => setEndDate(e.target.value)}
+              onChange={(e) => {
+                setEndDate(e.target.value)
+              }}
               className="w-full rounded border border-[var(--surface-border)] bg-[var(--background-primary)] px-3 py-2 text-[13px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             />
           </div>
@@ -874,10 +911,21 @@ export function InvoiceCreateFlow({
         description={`This period overlaps with ${overlaps.length} existing invoice${overlaps.length > 1 ? 's' : ''} (${overlaps.map((o) => `$${(o.amountDueCents / 100).toFixed(2)}${o.discardable ? ' draft' : ''}`).join(', ')}).${discardableOverlaps.length ? ' Delete the draft from ClauTime and Stripe to bill its time again, or continue anyway.' : ' Continue anyway?'}`}
         confirmLabel="Continue"
         cancelLabel="Cancel"
-        onConfirm={handleOverlapContinue}
+        onConfirm={() => generateNow()}
         onCancel={() => setShowOverlapWarning(false)}
         secondaryLabel={discardableOverlaps.length ? 'Delete draft' : undefined}
         onSecondary={handleDiscardOverlaps}
+      />
+
+      <ConfirmDialog
+        open={unreadable !== null}
+        title="This invoice could be missing hours"
+        description={`${presentationMode ? "ClauTime couldn't read some session files." : unreadable} Close anything that may be using them and try again. Generate anyway only if they aren't for this invoice.`}
+        confirmLabel="Try again"
+        onConfirm={() => generateNow()}
+        onCancel={() => setUnreadable(null)}
+        secondaryLabel="Generate anyway"
+        onSecondary={() => generateNow(true)}
       />
 
       {/* ACH Not Enabled Error */}

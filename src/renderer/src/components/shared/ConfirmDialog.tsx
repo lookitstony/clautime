@@ -48,7 +48,7 @@ export function ConfirmDialog({
       >
         <AlertDialogHeader>
           <AlertDialogTitle className="text-[var(--text-primary)]">{title}</AlertDialogTitle>
-          <AlertDialogDescription className="text-[var(--text-muted)]">
+          <AlertDialogDescription className="[overflow-wrap:anywhere] text-[var(--text-muted)]">
             {description}
           </AlertDialogDescription>
         </AlertDialogHeader>

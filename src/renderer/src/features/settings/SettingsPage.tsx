@@ -48,7 +48,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { useRescanStore } from '@/stores/use-rescan-store'
 import { cn } from '@/lib/utils'
-import { reportScanErrors } from '@/lib/scan-errors'
+import { reportScanErrors, warnUnread } from '@/lib/scan-errors'
 import { FolderSyncSettings } from './FolderSyncSettings'
 import { LocalFoldersSettings } from './LocalFoldersSettings'
 import { WorkspacePolicySettings } from './WorkspacePolicySettings'
@@ -126,6 +126,7 @@ export function SettingsPage(): React.JSX.Element {
       queryClient.invalidateQueries({ queryKey: ['sessions'] })
       queryClient.invalidateQueries({ queryKey: ['live'] })
       queryClient.invalidateQueries({ queryKey: ['git'] })
+      warnUnread(result.data)
       if (reportScanErrors(result.data.errors)) return false
       completeRescan(token)
       toast.dismiss('session-reconciliation-errors')
@@ -2595,6 +2596,7 @@ export function SettingsPage(): React.JSX.Element {
               if (!resetResult.success) throw new Error(resetResult.error.message)
               const scanResult = await window.api.sessions.scan()
               if (!scanResult.success) throw new Error(scanResult.error.message)
+              warnUnread(scanResult.data)
               clearRescanPending()
               queryClient.invalidateQueries({ queryKey: ['sessions'] })
               queryClient.invalidateQueries({ queryKey: ['live'] })

@@ -4,12 +4,17 @@ export const AI_MODEL = 'claude-haiku-4-5-20251001'
 const RETRY_DELAYS_MS = [1000, 3000]
 const MAX_DELAY_MS = 10_000
 const TIMEOUT_MS = 20_000
+/** After giving up, skip requests this long so an invoice's other lines don't each wait again. */
+const PAUSE_MS = 60_000
+
+let pausedUntil = 0
 
 const isTemporary = (status: number): boolean => status === 408 || status === 429 || status >= 500
 
 /**
  * Send one prompt to the Claude API and return its text, or null when it can't be had. Network
- * errors, timeouts, rate limits and overloads are retried; a bad key or request is not.
+ * errors, timeouts, rate limits and overloads are retried; a bad key or request is not. Once the
+ * retries run out, every request returns null for a minute.
  */
 export async function askClaude(
   apiKey: string,
@@ -17,6 +22,10 @@ export async function askClaude(
   maxTokens: number,
   label: string
 ): Promise<string | null> {
+  if (Date.now() < pausedUntil) {
+    log.warn(`AI ${label}: skipped, the service failed moments ago`)
+    return null
+  }
   for (let attempt = 0; ; attempt++) {
     let retryAfterMs = 0
     try {
@@ -48,6 +57,7 @@ export async function askClaude(
     }
     if (attempt >= RETRY_DELAYS_MS.length) {
       log.error(`AI ${label}: gave up after ${attempt + 1} attempts`)
+      pausedUntil = Date.now() + PAUSE_MS
       return null
     }
     const delay = Math.min(Math.max(RETRY_DELAYS_MS[attempt], retryAfterMs), MAX_DELAY_MS)

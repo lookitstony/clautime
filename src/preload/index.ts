@@ -339,6 +339,7 @@ const api = {
       startDate: string
       endDate: string
       projectId?: number
+      allowUnreadable?: boolean
     }): Promise<IpcResult<import('../shared/types/invoice').GenerateLineItemsResult>> =>
       ipcRenderer.invoke('invoice:generateLineItems', request),
     getAll: (filters?: {

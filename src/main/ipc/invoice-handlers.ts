@@ -423,10 +423,16 @@ export function registerInvoiceHandlers(): void {
     'invoice:generateLineItems',
     async (
       _event,
-      request: { clientId: number; startDate: string; endDate: string; projectId?: number }
+      request: {
+        clientId: number
+        startDate: string
+        endDate: string
+        projectId?: number
+        allowUnreadable?: boolean
+      }
     ): Promise<IpcResult<GenerateLineItemsResult>> => {
       try {
-        await importSessionsBeforeBilling()
+        await importSessionsBeforeBilling(request.allowUnreadable)
         const result = await invoiceService.generateLineItems(
           request.clientId,
           request.startDate,
@@ -436,6 +442,7 @@ export function registerInvoiceHandlers(): void {
         return ipcSuccess(result)
       } catch (error) {
         log.error('IPC invoice:generateLineItems failed:', error)
+        if (error instanceof AppError) return ipcError(error.code, error.message)
         return ipcError('INVOICE_GENERATE_ERROR', String(error))
       }
     }

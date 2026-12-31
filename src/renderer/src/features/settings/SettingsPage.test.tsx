@@ -5,7 +5,9 @@ import { toast } from 'sonner'
 import { SettingsPage } from './SettingsPage'
 import { useRescanStore } from '@/stores/use-rescan-store'
 
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('sonner', () => ({
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), dismiss: vi.fn() }
+}))
 
 let queryClient: QueryClient
 

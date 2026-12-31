@@ -36,6 +36,8 @@ export function applyDateShift(
   period: { start: string; end: string },
   workDays: string[]
 ): { descriptions: string[]; memo: string } {
+  // A date being retyped is empty for a moment; there is nothing to move until it is back.
+  if (!period.start || !period.end) return text
   const inPeriod = (day: string): boolean => day >= period.start && day <= period.end
   const move = (value: string): string =>
     value.replace(

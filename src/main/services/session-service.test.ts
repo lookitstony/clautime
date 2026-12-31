@@ -42,6 +42,7 @@ vi.mock('./settings-service', () => ({
 // Mock the parser functions
 const mockDiscoverFiles = vi.fn<() => Promise<string[]>>()
 const mockParseFile = vi.fn()
+const mockReadMeta = vi.fn(async (): Promise<unknown> => null)
 // Capture the discover options each provider receives (asserts override routing)
 const claudeDiscoverOpts: Array<{ rootOverride?: string }> = []
 const codexDiscoverOpts: Array<{ rootOverride?: string }> = []
@@ -58,7 +59,7 @@ vi.mock('../providers', () => {
       claudeDiscoverOpts.push(opts)
       return mockDiscoverFiles()
     },
-    readMeta: async () => null,
+    readMeta: () => mockReadMeta(),
     parseFile: (...args: unknown[]) => mockParseFile(...(args as []))
   }
   const codex = {
@@ -105,6 +106,7 @@ import { sessionService } from './session-service'
 import { adoptInitialWorkspacePolicy } from './workspace-policy'
 import { workspacePolicy } from '../db/schema/workspace-policy'
 import { reconciliationFingerprint } from './session-reconciliation'
+import { noteUnreadable } from '../parsers/read-failures'
 import type { ParsedSessionData, ParsedMessage } from '../parsers/types'
 
 const schema = {
@@ -945,6 +947,94 @@ describe('sessionService', () => {
 
       const result = await sessionService.scanSessions('/home/user/.claude')
       expect(result.newSessions).toBe(2)
+    })
+
+    describe('files that cannot be read', () => {
+      const file = '/home/user/.claude/projects/test/locked.jsonl'
+      const fail = (code: string): Error => Object.assign(new Error(code), { code, errno: -1 })
+      const parsed = (): ParsedSessionData =>
+        makeParsedSession(file, [
+          makeMessage('2026-03-04T10:00:00Z'),
+          makeMessage('2026-03-04T10:05:00Z')
+        ])
+      beforeEach(() => {
+        mockDiscoverFiles.mockResolvedValue([file])
+        mockStat.mockResolvedValue({ mtime: new Date('2026-03-04T12:00:00Z'), size: 10 })
+        mockParseFile.mockReset().mockResolvedValue(null)
+      })
+      const scan = (): ReturnType<typeof sessionService.scanSessions> =>
+        sessionService.scanSessions('/home/user/.claude')
+
+      it('reports a file that fails twice', async () => {
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable(file, fail('EBUSY'))
+          return null
+        })
+        expect((await scan()).unreadable).toEqual([file])
+        expect((await sessionService.scanAndRebuild()).unreadable).toEqual([file])
+      })
+      it('reports a file it cannot check for changes', async () => {
+        mockStat.mockRejectedValue(fail('EPERM'))
+        expect((await scan()).unreadable).toEqual([file])
+      })
+      it('reports a provider or folder that cannot be listed', async () => {
+        mockDiscoverFiles.mockRejectedValueOnce(fail('EACCES'))
+        expect((await scan()).unreadable).toEqual(['all claude sessions'])
+        mockDiscoverFiles.mockImplementationOnce(async () => {
+          noteUnreadable('/folder', fail('EACCES'))
+          return []
+        })
+        expect((await scan()).unreadable).toEqual(['/folder'])
+      })
+      it('reads a file with nothing in it once and does not report it', async () => {
+        expect((await scan()).unreadable).toBeUndefined()
+        expect(mockParseFile).toHaveBeenCalledTimes(1)
+      })
+      it('imports a file that was only locked for a moment', async () => {
+        mockParseFile
+          .mockImplementationOnce(async () => {
+            noteUnreadable(file, fail('EBUSY'))
+            return null
+          })
+          .mockResolvedValue(parsed())
+        expect(await scan()).toMatchObject({ newSessions: 1 })
+      })
+      it('imports nothing from a partly read file until all of it can be read', async () => {
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable('/subagent.jsonl', fail('EBUSY'))
+          return parsed()
+        })
+        expect(await scan()).toMatchObject({ newSessions: 0, unreadable: ['/subagent.jsonl'] })
+        mockParseFile.mockReset().mockResolvedValue(parsed())
+        const result = await scan()
+        expect(result).toMatchObject({ newSessions: 1 })
+        expect(result.unreadable).toBeUndefined()
+      })
+      it('imports what it can of a damaged file and keeps reporting it', async () => {
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable('/message.json', new TypeError('broken'))
+          return parsed()
+        })
+        expect(await scan()).toMatchObject({ newSessions: 1, damaged: ['/message.json'] })
+        expect(await scan()).toMatchObject({ updatedFiles: 1, damaged: ['/message.json'] })
+      })
+      it('does not report a file from an excluded folder', async () => {
+        mockReadMeta.mockResolvedValueOnce({ sessionId: 's', cwd: 'C:\\piped\\scratch\\x' })
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable(file, fail('EBUSY'))
+          return null
+        })
+        expect((await scan()).unreadable).toBeUndefined()
+      })
+      it('does not mark a locked file as read during the first backfill', async () => {
+        testDb.delete(rawMessages).run()
+        mockParseFile.mockImplementation(async () => {
+          noteUnreadable('/subagent.jsonl', fail('EBUSY'))
+          return parsed()
+        })
+        expect((await scan()).unreadable).toEqual(['/subagent.jsonl'])
+        expect(testDb.select().from(scanState).all()).toEqual([])
+      })
     })
 
     it('should handle empty file discovery gracefully', async () => {

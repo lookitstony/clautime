@@ -3,9 +3,9 @@ import { join } from 'node:path'
 import { existsSync } from 'node:fs'
 import log from 'electron-log/main.js'
 import { providerRegistry } from '../providers'
-import type { ParsedSessionData } from '../parsers/types'
+import { collectUnreadable, noteUnreadable } from '../parsers/read-failures'
 import type { SessionTool } from '../../shared/types/session'
-import type { ParseWorkRequest, ParseWorkResponse } from '../workers/parse-worker'
+import type { ParseOutcome, ParseWorkRequest, ParseWorkResponse } from '../workers/parse-worker'
 
 export interface ParseEntry {
   path: string
@@ -26,15 +26,20 @@ function parserById(id: SessionTool): NonNullable<(typeof providerRegistry)[numb
 async function parseInline(
   entries: ParseEntry[],
   offsets: Record<string, number>
-): Promise<(ParsedSessionData | null)[]> {
-  const results: (ParsedSessionData | null)[] = []
+): Promise<ParseOutcome[]> {
+  const results: ParseOutcome[] = []
   for (const entry of entries) {
-    try {
-      results.push(await parserById(entry.providerId).parseFile(entry.path, { offsets }))
-    } catch (err) {
-      log.warn(`Parse failed for ${entry.path}:`, err)
-      results.push(null)
-    }
+    results.push(
+      await collectUnreadable(async () => {
+        try {
+          return await parserById(entry.providerId).parseFile(entry.path, { offsets })
+        } catch (err) {
+          log.warn(`Parse failed for ${entry.path}:`, err)
+          noteUnreadable(entry.path, err)
+          return null
+        }
+      })
+    )
   }
   return results
 }
@@ -42,7 +47,7 @@ async function parseInline(
 function parseInWorker(
   entries: ParseEntry[],
   offsets: Record<string, number>
-): Promise<(ParsedSessionData | null)[]> {
+): Promise<ParseOutcome[]> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(workerPath)
     const timer = setTimeout(() => {
@@ -75,7 +80,7 @@ function parseInWorker(
 export async function parseSessionFiles(
   entries: ParseEntry[],
   offsets: Record<string, number>
-): Promise<(ParsedSessionData | null)[]> {
+): Promise<ParseOutcome[]> {
   if (entries.length === 0) return []
   if (process.env.VITEST || !existsSync(workerPath)) {
     return parseInline(entries, offsets)

@@ -85,3 +85,16 @@ describe('provider registry', () => {
     }
   })
 })
+
+it('reports a Claude folder chosen in Settings that is missing', async () => {
+  const { settingsService } = await import('../services/settings-service')
+  const { collectUnreadable } = await import('../parsers/read-failures')
+  const { join } = await import('node:path')
+  const { claudeProvider } = await import('./claude-provider')
+  const spy = vi
+    .spyOn(settingsService, 'getSetting')
+    .mockImplementation((key) => (key === 'claude_dir' ? 'Z:/gone' : null))
+  const { unreadable } = await collectUnreadable(() => claudeProvider.discoverFiles())
+  spy.mockRestore()
+  expect(unreadable).toEqual([join('Z:/gone', 'projects')])
+})

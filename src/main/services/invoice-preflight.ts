@@ -169,6 +169,11 @@ export function checkNewInvoiceBilling<S extends Record<string, unknown>>(
           'BILLING_REFERENCE_UNAVAILABLE',
           'A billed session is no longer available. Refresh the invoice preview.'
         )
+    if ((line.sessionIds ?? []).some((id) => byId.get(id)!.clientId !== clientId))
+      throw new AppError(
+        'INVOICE_CLIENT_MISMATCH',
+        'Some of this work belongs to another client. Generate the line items again.'
+      )
     for (const range of ranges) {
       const row = byId.get(range.sessionId)
       if (!row) continue

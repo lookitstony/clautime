@@ -127,6 +127,18 @@ describe('checkNewInvoiceBilling', () => {
     ).not.toThrow()
   })
 
+  it('rejects work that belongs to another client', () => {
+    expect(() =>
+      checkNewInvoiceBilling(
+        db,
+        8,
+        frozen,
+        receipt('2026-09-02T10:00:00.000Z', '2026-09-02T11:00:00.000Z'),
+        true
+      )
+    ).toThrow(expect.objectContaining({ code: 'INVOICE_CLIENT_MISMATCH' }))
+  })
+
   it('rejects a preview naming a session that no longer exists', () => {
     const stale = receipt('2026-09-02T10:00:00.000Z', '2026-09-02T11:00:00.000Z')
     stale.lines[0].sessionIds = [99]
