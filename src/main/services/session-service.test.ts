@@ -432,6 +432,52 @@ describe('sessionService', () => {
       }
     })
 
+    it('writes only re-parsed rows that changed, with or without a uuid', async () => {
+      const file = '/fixtures/reparsed.jsonl'
+      const usage = (outputTokens: number): ParsedMessage['usage'] => ({
+        inputTokens: 1,
+        outputTokens,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0
+      })
+      const parse = (outputTokens: number): ParsedSessionData => ({
+        ...makeParsedSession(file, [
+          makeMessage('2026-03-04T10:00:00Z', { uuid: 'a' }),
+          makeMessage('2026-03-04T10:01:00Z', { uuid: 'b', usage: usage(outputTokens) }),
+          makeMessage('2026-03-04T10:02:00Z', { toolNames: ['Read'] }),
+          makeMessage('2026-03-04T10:03:00Z', { parentUuid: 'b', usage: usage(outputTokens) })
+        ]),
+        subagentMessages: [
+          makeMessage('2026-03-04T10:01:30Z', { uuid: 'sub', usage: usage(outputTokens) })
+        ]
+      })
+      mockDiscoverFiles.mockResolvedValue([file])
+      let size = 0
+      const scan = async (outputTokens: number): Promise<number[]> => {
+        mockStat.mockResolvedValue({ mtime: new Date(), size: ++size })
+        mockParseFile.mockResolvedValue(parse(outputTokens))
+        testSqlite.exec('DELETE FROM written')
+        await sessionService.scanSessions()
+        return testSqlite.prepare('SELECT id FROM written ORDER BY id').pluck().all() as number[]
+      }
+      testSqlite.exec(`CREATE TEMP TABLE written (id INTEGER);
+        CREATE TEMP TRIGGER note_update AFTER UPDATE ON raw_messages
+          BEGIN INSERT INTO written VALUES (new.id); END;`)
+
+      await scan(5)
+      const before = testDb.select().from(rawMessages).all()
+      expect(before).toHaveLength(6)
+      expect(await scan(5)).toEqual([])
+      expect(testDb.select().from(rawMessages).all()).toEqual(before)
+
+      const changed = before.filter((row) => row.outputTokens === 5).map((row) => row.id)
+      expect(changed).toHaveLength(3)
+      expect(await scan(9)).toEqual(changed)
+      expect(testDb.select().from(rawMessages).all()).toEqual(
+        before.map((row) => (changed.includes(row.id) ? { ...row, outputTokens: 9 } : row))
+      )
+    })
+
     it('serves event-loop callbacks between source commits without yielding inside a transaction', async () => {
       const files = ['/fixtures/first.jsonl', '/fixtures/second.jsonl', '/fixtures/third.jsonl']
       mockDiscoverFiles.mockResolvedValue(files)

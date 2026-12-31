@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { and, eq, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
 import type { getDb } from '../db'
 import { sessions, type Session } from '../db/schema/sessions'
 import { sessionLegacyRecords } from '../db/schema/session-legacy'
@@ -14,12 +14,23 @@ export function adoptedLegacySessionsElsewhere(
   sourceFile: string,
   detected: DetectedSession[]
 ) {
-  if (!detected.length) return []
+  const conversations = [...new Set(detected.map((d) => d.claudeSessionId).filter((id) => !!id))]
+  if (!conversations.length) return []
   return db
     .select({ row: sessions, legacy: sessionLegacyRecords.session })
     .from(sessionLegacyRecords)
     .innerJoin(sessions, eq(sessions.id, sessionLegacyRecords.sessionId))
-    .where(and(ne(sessions.sourceFile, ''), ne(sessions.sourceFile, sourceFile)))
+    .where(
+      and(
+        ne(sessions.sourceFile, ''),
+        ne(sessions.sourceFile, sourceFile),
+        // Indexed; without it every legacy record is parsed for every imported file.
+        inArray(
+          sql`json_extract(${sessionLegacyRecords.session}, '$.claudeSessionId')`,
+          conversations
+        )
+      )
+    )
     .all()
     .filter(
       ({ legacy }) =>

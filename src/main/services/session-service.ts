@@ -24,8 +24,10 @@ import {
   or,
   isNull,
   isNotNull,
+  getTableColumns,
   type SQL
 } from 'drizzle-orm'
+import type { SQLiteColumn } from 'drizzle-orm/sqlite-core'
 import log from 'electron-log/main.js'
 import { getDb } from '../db'
 import { sessions } from '../db/schema/sessions'
@@ -130,6 +132,34 @@ async function discoverFilesByProvider(
   )
 }
 
+const { id: _id, createdAt: _createdAt, ...STORED_MESSAGE_COLUMNS } = getTableColumns(rawMessages)
+const STORED_PROGRESS_COLUMNS = {
+  sourceFile: progressEvents.sourceFile,
+  timestamp: progressEvents.timestamp
+}
+
+/**
+ * Rows straight from SQLite, in file and time order. Every scan reads a session's whole history
+ * back, and Drizzle's per-row mapping took most of that time. Only for plain text/integer columns.
+ */
+function readStored<
+  TTable extends typeof rawMessages | typeof progressEvents,
+  TKey extends keyof TTable['$inferSelect'] & string
+>(
+  db: ReturnType<typeof getDb>,
+  table: TTable,
+  columns: Record<TKey, SQLiteColumn>,
+  storedIn: (column: TTable['sourceFile']) => SQL | undefined
+): Pick<TTable['$inferSelect'], TKey>[] {
+  const selected = Object.entries<SQLiteColumn>(columns).map(
+    ([key, column]) => sql`${column} AS ${sql.identifier(key)}`
+  )
+  const where = storedIn(table.sourceFile)
+  return db.all(
+    sql`select ${sql.join(selected, sql`, `)} from ${table}${where ? sql` where ${where}` : sql``} order by ${table.sourceFile}, ${table.timestamp}`
+  )
+}
+
 /**
  * Reconstruct per-file ParsedSessionData from the raw_messages store.
  * With no filter it covers every stored file (full rebuild). With a filter it
@@ -182,32 +212,14 @@ function reconstructParsedFromRaw(
       sql`${column} < ${dir.slice(0, -1) + String.fromCharCode(sep.charCodeAt(0) + 1)}`
     )!
 
-  const allRawMessages = db
-    .select()
-    .from(rawMessages)
-    .where(
-      fileList
-        ? or(
-            inArray(rawMessages.sourceFile, fileList),
-            ...subDirectories.map((dir) => directoryRange(rawMessages.sourceFile, dir))
-          )
-        : undefined
-    )
-    .orderBy(rawMessages.sourceFile, rawMessages.timestamp)
-    .all()
-  const allProgressEvents = db
-    .select()
-    .from(progressEvents)
-    .where(
-      fileList
-        ? or(
-            inArray(progressEvents.sourceFile, fileList),
-            ...subDirectories.map((dir) => directoryRange(progressEvents.sourceFile, dir))
-          )
-        : undefined
-    )
-    .orderBy(progressEvents.sourceFile, progressEvents.timestamp)
-    .all()
+  const storedIn = (
+    column: typeof rawMessages.sourceFile | typeof progressEvents.sourceFile
+  ): SQL | undefined =>
+    fileList
+      ? or(inArray(column, fileList), ...subDirectories.map((dir) => directoryRange(column, dir)))
+      : undefined
+  const allRawMessages = readStored(db, rawMessages, STORED_MESSAGE_COLUMNS, storedIn)
+  const allProgressEvents = readStored(db, progressEvents, STORED_PROGRESS_COLUMNS, storedIn)
 
   // Group by sourceFile (main messages only, isSubagent=0)
   const mainByFile = new Map<string, typeof allRawMessages>()
@@ -1909,35 +1921,85 @@ function insertModelUsage(
     .run()
 }
 
-/** Refresh a re-parsed null-uuid row's mutable fields (mirrors the uuid upsert). */
-function updateNullUuidRow(
-  tx: Pick<ReturnType<typeof getDb>, 'update'>,
-  sourceFile: string,
-  msg: ParsedMessage
-): void {
-  tx.update(rawMessages)
-    .set({
-      model: msg.model,
-      inputTokens: msg.usage?.inputTokens ?? 0,
-      outputTokens: msg.usage?.outputTokens ?? 0,
-      cacheCreationInputTokens: msg.usage?.cacheCreationInputTokens ?? 0,
-      cacheReadInputTokens: msg.usage?.cacheReadInputTokens ?? 0,
-      isToolResult: msg.isToolResult ? 1 : 0,
-      hasToolUse: msg.hasToolUse ? 1 : 0,
-      toolNames: msg.toolNames.length > 0 ? JSON.stringify(msg.toolNames) : null
+/** The fields a re-parsed message may change; some providers rewrite usage totals in place. */
+const REFRESHED_MESSAGE_COLUMNS = {
+  timestamp: rawMessages.timestamp,
+  model: rawMessages.model,
+  inputTokens: rawMessages.inputTokens,
+  outputTokens: rawMessages.outputTokens,
+  cacheCreationInputTokens: rawMessages.cacheCreationInputTokens,
+  cacheReadInputTokens: rawMessages.cacheReadInputTokens,
+  isToolResult: rawMessages.isToolResult,
+  hasToolUse: rawMessages.hasToolUse,
+  toolNames: rawMessages.toolNames
+}
+
+type RawMessageRow = Omit<typeof rawMessages.$inferSelect, 'id'>
+
+/**
+ * Prepared once per import: building each statement again per message cost more than running it.
+ * Re-parsed rows are only written when something in them changed.
+ */
+function prepareRawMessageWrites(db: ReturnType<typeof getDb>): {
+  store: (row: RawMessageRow) => void
+  refreshWithoutUuid: (row: RawMessageRow) => void
+  storeProgress: (row: { sourceFile: string; timestamp: string; isSubagent: number }) => void
+} {
+  const refreshed = Object.entries(REFRESHED_MESSAGE_COLUMNS)
+  const values = Object.fromEntries(
+    [...Object.keys(STORED_MESSAGE_COLUMNS), 'createdAt'].map((key) => [key, sql.placeholder(key)])
+  ) as unknown as RawMessageRow
+  // The partial unique index (source_file, uuid) only covers rows that have a uuid.
+  const upsert = db
+    .insert(rawMessages)
+    .values(values)
+    .onConflictDoUpdate({
+      target: [rawMessages.sourceFile, rawMessages.uuid],
+      targetWhere: sql`uuid IS NOT NULL`,
+      set: Object.fromEntries(
+        refreshed.map(([key, column]) => [key, sql`excluded.${sql.identifier(column.name)}`])
+      ),
+      setWhere: or(
+        ...refreshed.map(
+          ([, column]) => sql`${column} IS NOT excluded.${sql.identifier(column.name)}`
+        )
+      )
     })
-    .where(
-      and(
-        eq(rawMessages.sourceFile, sourceFile),
-        eq(rawMessages.timestamp, msg.timestamp),
-        eq(rawMessages.type, msg.type),
-        msg.parentUuid
-          ? eq(rawMessages.parentUuid, msg.parentUuid)
-          : isNull(rawMessages.parentUuid),
-        isNull(rawMessages.uuid)
+    .prepare()
+  const refresh = db
+    .update(rawMessages)
+    .set(
+      Object.fromEntries(
+        refreshed
+          .filter(([key]) => key !== 'timestamp')
+          .map(([key]) => [key, sql`${sql.placeholder(key)}`])
       )
     )
-    .run()
+    .where(
+      and(
+        eq(rawMessages.sourceFile, sql.placeholder('sourceFile')),
+        eq(rawMessages.timestamp, sql.placeholder('timestamp')),
+        eq(rawMessages.type, sql.placeholder('type')),
+        sql`${rawMessages.parentUuid} IS ${sql.placeholder('parentUuid')}`,
+        isNull(rawMessages.uuid),
+        or(...refreshed.map(([key, column]) => sql`${column} IS NOT ${sql.placeholder(key)}`))
+      )
+    )
+    .prepare()
+  const progress = db
+    .insert(progressEvents)
+    .values({
+      sourceFile: sql.placeholder('sourceFile'),
+      timestamp: sql.placeholder('timestamp'),
+      isSubagent: sql.placeholder('isSubagent')
+    })
+    .onConflictDoNothing()
+    .prepare()
+  return {
+    store: (row) => void upsert.run(row),
+    refreshWithoutUuid: (row) => void refresh.run({ ...row, parentUuid: row.parentUuid || null }),
+    storeProgress: (row) => void progress.run(row)
+  }
 }
 
 /**
@@ -1947,7 +2009,9 @@ async function storeRawMessages(
   parsedSessions: ParsedSessionData[],
   persistOffsets = true
 ): Promise<void> {
+  if (parsedSessions.length === 0) return
   const db = getDb()
+  const writes = prepareRawMessageWrites(db)
 
   const nullKey = (sf: string, ts: string, type: string, parentUuid: string | null): string =>
     `${sf}\u0000${ts}\u0000${type}\u0000${parentUuid ?? ''}`
@@ -1985,106 +2049,43 @@ async function storeRawMessages(
 
       storeActivityEvidence(tx, parsed, now)
 
-      // Store main messages
-      for (const msg of parsed.messages) {
-        if (msg.uuid) {
-          // Upsert on the partial unique index (source_file, uuid) WHERE uuid IS
-          // NOT NULL. Sessions are now detected from these rows rather than the
-          // fresh parse, so a re-parsed message must refresh its stored values
-          // (some providers rewrite messages in place, e.g. usage totals).
-          tx.run(
-            sql`INSERT INTO raw_messages (source_file, claude_session_id, type, timestamp, cwd, git_branch, model, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, uuid, parent_uuid, is_tool_result, has_tool_use, tool_names, is_subagent, project_path_encoded, created_at) VALUES (${parsed.sourceFile}, ${msg.sessionId || null}, ${msg.type}, ${msg.timestamp}, ${msg.cwd}, ${msg.gitBranch}, ${msg.model}, ${msg.usage?.inputTokens ?? 0}, ${msg.usage?.outputTokens ?? 0}, ${msg.usage?.cacheCreationInputTokens ?? 0}, ${msg.usage?.cacheReadInputTokens ?? 0}, ${msg.uuid}, ${msg.parentUuid}, ${msg.isToolResult ? 1 : 0}, ${msg.hasToolUse ? 1 : 0}, ${msg.toolNames.length > 0 ? JSON.stringify(msg.toolNames) : null}, ${0}, ${projectPathEncoded}, ${now}) ON CONFLICT(source_file, uuid) WHERE uuid IS NOT NULL DO UPDATE SET timestamp=excluded.timestamp, model=excluded.model, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, cache_creation_input_tokens=excluded.cache_creation_input_tokens, cache_read_input_tokens=excluded.cache_read_input_tokens, tool_names=excluded.tool_names, has_tool_use=excluded.has_tool_use, is_tool_result=excluded.is_tool_result`
-          )
-        } else {
-          // Null-uuid: dedup on (sourceFile, timestamp, type, parentUuid) via
-          // preloaded keys; refresh usage on a re-parsed match (see uuid upsert)
-          const key = nullKey(parsed.sourceFile, msg.timestamp, msg.type, msg.parentUuid)
-          if (existingNullKeys.has(key)) {
-            updateNullUuidRow(tx, parsed.sourceFile, msg)
-          } else {
-            existingNullKeys.add(key)
-            tx.insert(rawMessages)
-              .values({
-                sourceFile: parsed.sourceFile,
-                claudeSessionId: msg.sessionId || null,
-                type: msg.type,
-                timestamp: msg.timestamp,
-                cwd: msg.cwd,
-                gitBranch: msg.gitBranch,
-                model: msg.model,
-                inputTokens: msg.usage?.inputTokens ?? 0,
-                outputTokens: msg.usage?.outputTokens ?? 0,
-                cacheCreationInputTokens: msg.usage?.cacheCreationInputTokens ?? 0,
-                cacheReadInputTokens: msg.usage?.cacheReadInputTokens ?? 0,
-                uuid: null,
-                parentUuid: msg.parentUuid,
-                isToolResult: msg.isToolResult ? 1 : 0,
-                hasToolUse: msg.hasToolUse ? 1 : 0,
-                toolNames: msg.toolNames.length > 0 ? JSON.stringify(msg.toolNames) : null,
-                isSubagent: 0,
-                projectPathEncoded,
-                createdAt: now
-              })
-              .run()
-          }
+      const store = (msg: ParsedMessage, sourceFile: string, isSubagent: number): void => {
+        const row: RawMessageRow = {
+          sourceFile,
+          claudeSessionId: msg.sessionId || null,
+          type: msg.type,
+          timestamp: msg.timestamp,
+          cwd: msg.cwd,
+          gitBranch: msg.gitBranch,
+          model: msg.model,
+          inputTokens: msg.usage?.inputTokens ?? 0,
+          outputTokens: msg.usage?.outputTokens ?? 0,
+          cacheCreationInputTokens: msg.usage?.cacheCreationInputTokens ?? 0,
+          cacheReadInputTokens: msg.usage?.cacheReadInputTokens ?? 0,
+          uuid: msg.uuid || null,
+          parentUuid: msg.parentUuid,
+          isToolResult: msg.isToolResult ? 1 : 0,
+          hasToolUse: msg.hasToolUse ? 1 : 0,
+          toolNames: msg.toolNames.length > 0 ? JSON.stringify(msg.toolNames) : null,
+          isSubagent,
+          projectPathEncoded,
+          createdAt: now
         }
+        if (row.uuid) return writes.store(row)
+        // Without a uuid, dedup on (sourceFile, timestamp, type, parentUuid) via preloaded keys.
+        const key = nullKey(sourceFile, msg.timestamp, msg.type, msg.parentUuid)
+        if (existingNullKeys.has(key)) return writes.refreshWithoutUuid(row)
+        existingNullKeys.add(key)
+        writes.store(row)
       }
+      for (const msg of parsed.messages) store(msg, parsed.sourceFile, 0)
+      for (const msg of parsed.subagentMessages ?? []) store(msg, subFileOf(msg), 1)
 
-      // Store subagent messages
-      for (const msg of parsed.subagentMessages ?? []) {
-        const subSourceFile =
-          (msg as ParsedMessage & { sourceFile?: string }).sourceFile || parsed.sourceFile
-
-        if (msg.uuid) {
-          tx.run(
-            sql`INSERT INTO raw_messages (source_file, claude_session_id, type, timestamp, cwd, git_branch, model, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, uuid, parent_uuid, is_tool_result, has_tool_use, tool_names, is_subagent, project_path_encoded, created_at) VALUES (${subSourceFile}, ${msg.sessionId || null}, ${msg.type}, ${msg.timestamp}, ${msg.cwd}, ${msg.gitBranch}, ${msg.model}, ${msg.usage?.inputTokens ?? 0}, ${msg.usage?.outputTokens ?? 0}, ${msg.usage?.cacheCreationInputTokens ?? 0}, ${msg.usage?.cacheReadInputTokens ?? 0}, ${msg.uuid}, ${msg.parentUuid}, ${msg.isToolResult ? 1 : 0}, ${msg.hasToolUse ? 1 : 0}, ${msg.toolNames.length > 0 ? JSON.stringify(msg.toolNames) : null}, ${1}, ${projectPathEncoded}, ${now}) ON CONFLICT(source_file, uuid) WHERE uuid IS NOT NULL DO UPDATE SET timestamp=excluded.timestamp, model=excluded.model, input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens, cache_creation_input_tokens=excluded.cache_creation_input_tokens, cache_read_input_tokens=excluded.cache_read_input_tokens, tool_names=excluded.tool_names, has_tool_use=excluded.has_tool_use, is_tool_result=excluded.is_tool_result`
-          )
-        } else {
-          const key = nullKey(subSourceFile, msg.timestamp, msg.type, msg.parentUuid)
-          if (existingNullKeys.has(key)) {
-            updateNullUuidRow(tx, subSourceFile, msg)
-          } else {
-            existingNullKeys.add(key)
-            tx.insert(rawMessages)
-              .values({
-                sourceFile: subSourceFile,
-                claudeSessionId: msg.sessionId || null,
-                type: msg.type,
-                timestamp: msg.timestamp,
-                cwd: msg.cwd,
-                gitBranch: msg.gitBranch,
-                model: msg.model,
-                inputTokens: msg.usage?.inputTokens ?? 0,
-                outputTokens: msg.usage?.outputTokens ?? 0,
-                cacheCreationInputTokens: msg.usage?.cacheCreationInputTokens ?? 0,
-                cacheReadInputTokens: msg.usage?.cacheReadInputTokens ?? 0,
-                uuid: null,
-                parentUuid: msg.parentUuid,
-                isToolResult: msg.isToolResult ? 1 : 0,
-                hasToolUse: msg.hasToolUse ? 1 : 0,
-                toolNames: msg.toolNames.length > 0 ? JSON.stringify(msg.toolNames) : null,
-                isSubagent: 1,
-                projectPathEncoded,
-                createdAt: now
-              })
-              .run()
-          }
-        }
-      }
-
-      // Store main progress events (ON CONFLICT DO NOTHING via unique index)
-      for (const ts of parsed.progressTimestamps) {
-        tx.run(
-          sql`INSERT OR IGNORE INTO progress_events (source_file, timestamp, is_subagent) VALUES (${parsed.sourceFile}, ${ts}, ${0})`
-        )
-      }
-
-      // Store subagent progress events
-      for (const ts of parsed.subagentProgressTimestamps ?? []) {
-        tx.run(
-          sql`INSERT OR IGNORE INTO progress_events (source_file, timestamp, is_subagent) VALUES (${parsed.sourceFile}, ${ts}, ${1})`
-        )
-      }
+      const { sourceFile } = parsed
+      for (const timestamp of parsed.progressTimestamps)
+        writes.storeProgress({ sourceFile, timestamp, isSubagent: 0 })
+      for (const timestamp of parsed.subagentProgressTimestamps ?? [])
+        writes.storeProgress({ sourceFile, timestamp, isSubagent: 1 })
     })
 
     // Normal scans commit offsets with reconciliation; backfill persists here.

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { journalCapturedActivity } from './folder-sync-capture'
 import { activityObservers, sourceMachines } from '../db/schema/activity-observers'
 import { getLocalDeviceSession } from './device-context'
+import { and, eq, sql } from 'drizzle-orm'
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import {
   activityIdentities,
@@ -38,6 +39,62 @@ export function storeActivityEvidence<S extends Record<string, unknown>>(
 ): void {
   const device = getLocalDeviceSession()
   const capturedObservationIds = new Set<string>()
+  let machineStored = false
+  // Prepared once per file; building them for every event dominated large imports.
+  const value = sql.placeholder
+  const findSource = tx
+    .select({ observationId: activitySources.observationId })
+    .from(activitySources)
+    .where(
+      and(
+        eq(activitySources.observationId, value('observationId')),
+        eq(activitySources.sourceFile, value('sourceFile')),
+        eq(activitySources.isSubagent, value('isSubagent'))
+      )
+    )
+    .prepare()
+  const insertIdentity = tx
+    .insert(activityIdentities)
+    .values({
+      eventId: value('eventId'),
+      provider: value('provider'),
+      identityVersion: value('identityVersion'),
+      conversationId: value('conversationId'),
+      basis: value('basis'),
+      nativeEventId: value('nativeEventId')
+    })
+    .onConflictDoNothing()
+    .prepare()
+  const insertObservation = tx
+    .insert(activityObservations)
+    .values({
+      id: value('id'),
+      eventId: value('eventId'),
+      version: 1,
+      kind: value('kind'),
+      payloadJson: value('payloadJson'),
+      createdAt: value('createdAt')
+    })
+    .onConflictDoNothing()
+    .prepare()
+  const insertObserver = tx
+    .insert(activityObservers)
+    .values({
+      observationId: value('observationId'),
+      deviceId: device.deviceId,
+      basis: 'observed'
+    })
+    .onConflictDoNothing()
+    .prepare()
+  const insertSource = tx
+    .insert(activitySources)
+    .values({
+      observationId: value('observationId'),
+      sourceFile: value('sourceFile'),
+      isSubagent: value('isSubagent')
+    })
+    .onConflictDoNothing()
+    .prepare()
   function observe(
     identity: EventKey,
     kind: ObservationKind,
@@ -51,8 +108,17 @@ export function storeActivityEvidence<S extends Record<string, unknown>>(
       .digest('hex')
     const id = `observation:v1:${hash}`
     capturedObservationIds.add(id)
-    tx.insert(activityIdentities)
-      .values({
+    if (!machineStored) {
+      tx.insert(sourceMachines)
+        .values({ deviceId: device.deviceId, initialName: device.machineName })
+        .onConflictDoNothing()
+        .run()
+      machineStored = true
+    }
+    const source = { observationId: id, sourceFile, isSubagent: isSubagent ? 1 : 0 }
+    // A stored source proves its observation and identity are stored too (foreign keys).
+    if (!findSource.get(source)) {
+      insertIdentity.run({
         eventId: identity.eventId,
         provider: identity.provider,
         identityVersion: identity.version,
@@ -60,31 +126,16 @@ export function storeActivityEvidence<S extends Record<string, unknown>>(
         basis: identity.basis,
         nativeEventId: identity.nativeEventId
       })
-      .onConflictDoNothing()
-      .run()
-    tx.insert(activityObservations)
-      .values({
+      insertObservation.run({
         id,
         eventId: identity.eventId,
-        version: 1,
         kind,
         payloadJson,
         createdAt: now
       })
-      .onConflictDoNothing()
-      .run()
-    tx.insert(sourceMachines)
-      .values({ deviceId: device.deviceId, initialName: device.machineName })
-      .onConflictDoNothing()
-      .run()
-    tx.insert(activityObservers)
-      .values({ observationId: id, deviceId: device.deviceId, basis: 'observed' })
-      .onConflictDoNothing()
-      .run()
-    tx.insert(activitySources)
-      .values({ observationId: id, sourceFile, isSubagent: isSubagent ? 1 : 0 })
-      .onConflictDoNothing()
-      .run()
+      insertSource.run(source)
+    }
+    insertObserver.run({ observationId: id })
   }
 
   const opencode = parsed.opencodeActivityEvidence
