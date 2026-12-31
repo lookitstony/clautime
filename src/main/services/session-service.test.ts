@@ -127,7 +127,7 @@ function setupTestDb(): void {
   testSqlite.pragma('journal_mode = WAL')
   testDb = drizzle(testSqlite, { schema })
   migrate(testDb, { migrationsFolder: join(__dirname, '../db/migrations') })
-  // Seed a dummy raw_messages row so _backfillIfNeeded skips (avoids consuming mocks)
+  // Seed a dummy raw_messages row so scans treat earlier scan state as valid
   testDb
     .insert(rawMessages)
     .values({
@@ -430,6 +430,34 @@ describe('sessionService', () => {
           false
         )
       }
+    })
+
+    it('creates sessions on a first run, and keeps files due from where they were read', async () => {
+      testDb.delete(rawMessages).run()
+      testDb
+        .insert(scanState)
+        .values({
+          filePath: '/fixtures/f0.jsonl',
+          lastModifiedAt: '2026-03-04T12:00:00Z',
+          lastScannedAt: '2099-01-01T00:00:00Z',
+          sessionCount: 0,
+          lastFileSize: 100
+        })
+        .run()
+      const files = Array.from({ length: 20 }, (_, i) => `/fixtures/f${i}.jsonl`)
+      mockDiscoverFiles.mockResolvedValue(files)
+      mockStat.mockResolvedValue({ mtime: new Date('2026-03-04T12:00:00Z'), size: 100 })
+      // The last file grew from 90 to 100 bytes after it was read.
+      mockParseFile.mockImplementation(async (file: string) => ({
+        ...makeParsedSession(file, [makeMessage('2026-03-04T10:00:00Z', { uuid: file })]),
+        fileOffsets: { [file]: file === files[19] ? 90 : 100 }
+      }))
+      const result = await sessionService.scanSessions()
+      expect(result).toMatchObject({ newSessions: 20, updatedFiles: 20 })
+      expect(testDb.select().from(sessions).all()).toHaveLength(20)
+      mockParseFile.mockClear()
+      expect((await sessionService.scanSessions()).updatedFiles).toBe(1)
+      expect(mockParseFile.mock.calls.map(([file]) => file)).toEqual([files[19]])
     })
 
     it('writes only re-parsed rows that changed, with or without a uuid', async () => {
@@ -1072,7 +1100,7 @@ describe('sessionService', () => {
         })
         expect((await scan()).unreadable).toBeUndefined()
       })
-      it('does not mark a locked file as read during the first backfill', async () => {
+      it('does not mark a locked file as read on a first run', async () => {
         testDb.delete(rawMessages).run()
         mockParseFile.mockImplementation(async () => {
           noteUnreadable('/subagent.jsonl', fail('EBUSY'))

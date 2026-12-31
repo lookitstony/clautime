@@ -248,7 +248,7 @@ describe('retention with real source files and a restarted database', () => {
     const prefix =
       event('first', '2026-03-04T10:00:00.000Z') + event('reply', '2026-03-04T10:10:00.000Z', 200)
     await writeFile(sourceFile, prefix)
-    // First-run backfill captures raw messages; rebuild performs its initial reconciliation.
+    // A first scan captures raw messages; rebuild performs its initial reconciliation.
     expect((await sessionService.scanAndRebuild()).errors).toHaveLength(1)
     expect(db.select().from(sessions).all()).toEqual([original])
     const review = sessionService.getReconciliationCases()[0]
@@ -836,7 +836,7 @@ describe('Step 0 review regressions', () => {
       })
       .returning()
       .get()
-    // Existing captured data bypasses the one-time legacy backfill.
+    // Existing captured data keeps this from counting as a first run.
     captured(bad, 'old', '2026-03-04T10:00:00Z')
     await writeFile(
       bad,
