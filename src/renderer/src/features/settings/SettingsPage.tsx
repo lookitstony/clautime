@@ -622,8 +622,7 @@ export function SettingsPage(): React.JSX.Element {
     async (id: number) => {
       const r = await window.api.secretScan.redactFinding(id)
       if (!r.success) {
-        toast.error('Failed to redact finding')
-        return
+        toast.error('Failed to redact finding', { description: r.error.message })
       }
       refetchFindings()
       refetchSummary()

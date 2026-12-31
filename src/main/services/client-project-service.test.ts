@@ -416,6 +416,46 @@ describe('ClientProjectService — Session Attribution', () => {
     expect(allSessions[0].clientId).toBe(client.id)
   })
 
+  it('assigns main-folder sessions once a later worktree session creates the project', () => {
+    const main = 'C:\\late\\repo'
+    for (const projectPath of [main, `${main}\\.claude\\worktrees\\x`, main]) {
+      db.insert(sessionsSchema.sessions)
+        .values({
+          projectPath,
+          startedAt: '2026-09-08T14:00:00Z',
+          endedAt: '2026-09-08T15:00:00Z',
+          durationMinutes: 60
+        })
+        .run()
+    }
+    clientProjectService.attributeSessions()
+    const rows = db.select().from(sessionsSchema.sessions).all()
+    expect(rows[1].projectId).not.toBeNull()
+    expect(rows.map((row) => row.projectId)).toEqual(Array(3).fill(rows[1].projectId))
+  })
+
+  it('reports a change when unassigned sessions appear or are assigned', () => {
+    const add = (projectPath: string): void => {
+      db.insert(sessionsSchema.sessions)
+        .values({
+          projectPath,
+          startedAt: '2026-09-08T14:00:00Z',
+          endedAt: '2026-09-08T15:00:00Z',
+          durationMinutes: 60
+        })
+        .run()
+    }
+    const empty = clientProjectService.unassignedSessionsKey()
+    add('C:\\apps\\Lonely')
+    const one = clientProjectService.unassignedSessionsKey()
+    expect(one).not.toBe(empty)
+    expect(clientProjectService.unassignedSessionsKey()).toBe(one)
+    db.update(sessionsSchema.sessions).set({ status: 'completed' }).run()
+    expect(clientProjectService.unassignedSessionsKey()).toBe(one)
+    add('C:\\apps\\Lonely')
+    expect(clientProjectService.unassignedSessionsKey()).not.toBe(one)
+  })
+
   it('skips already-attributed sessions', () => {
     const client = clientProjectService.createClient({ name: 'SkipClient' })
     const project = clientProjectService.createProject({

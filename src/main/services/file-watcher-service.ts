@@ -17,6 +17,7 @@ import { decodeProjectPath, encodeProjectPath } from './session-detector'
 import { getCodexSessionsDir, readCodexSessionMeta } from '../parsers/codex-parser'
 import { mainProjectPath } from './worktree-paths'
 import { setMarkedFolderListener } from './project-folder-marker'
+import { projectFolderMappingRevision } from './project-folder-mappings'
 import { isProviderEnabled } from './provider-tracking'
 import { isExcludedProjectDir, isExcludedProjectPath } from '../../shared/paths'
 import type { Project } from '../../shared/types/client-project'
@@ -39,6 +40,8 @@ export const fileWatcherService = {
   _mainWindow: null as BrowserWindow | null,
   _debounceTimers: new Map<string, ReturnType<typeof setTimeout>>(),
   _pendingCodexFiles: new Set<string>(),
+  _attributedMappingRevision: -1,
+  _unassignedKey: null as string | null,
   _knownDirs: new Set<string>(),
 
   async start(mainWindow: BrowserWindow): Promise<void> {
@@ -197,7 +200,9 @@ export const fileWatcherService = {
       projectDirName,
       setTimeout(() => {
         this._debounceTimers.delete(projectDirName)
-        this._runIncrementalScan(projectDirName)
+        // A scan started now would be skipped, losing this change; wait for another turn.
+        if (sessionService._scanInProgress) this._debouncedScan(filePath)
+        else this._runIncrementalScan(projectDirName)
       }, DEBOUNCE_MS)
     )
   },
@@ -256,7 +261,17 @@ export const fileWatcherService = {
 
       // Run incremental scan filtered to just this project's files
       const result = await sessionService.scanSessions(undefined, [projectDirName])
-      clientProjectService.attributeSessions()
+      const mappingRevision = projectFolderMappingRevision()
+      // The key also catches sessions saved by a failed scan or a history recheck.
+      if (
+        result.updatedFiles > 0 ||
+        mappingRevision !== this._attributedMappingRevision ||
+        clientProjectService.unassignedSessionsKey() !== this._unassignedKey
+      ) {
+        clientProjectService.attributeSessions()
+        this._attributedMappingRevision = mappingRevision
+        this._unassignedKey = clientProjectService.unassignedSessionsKey()
+      }
 
       // Pick up any new git commits for THIS project only, then correlate.
       // A full scanCommits() here spawned git for every registered project on

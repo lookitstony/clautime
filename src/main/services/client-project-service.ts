@@ -1,5 +1,5 @@
 import { journalSessionMutations } from './folder-sync-session-local'
-import { eq, and } from 'drizzle-orm'
+import { eq, and, isNull, sql } from 'drizzle-orm'
 import log from 'electron-log/main.js'
 import { getDb } from '../db'
 import { clients } from '../db/schema/clients'
@@ -21,6 +21,7 @@ import {
   findProjectFolderMapping,
   getProjectFolderMapping,
   isProjectFolderDiscoveryBlocked,
+  projectFolderMappingRevision,
   setProjectFolderMapping,
   removeProjectFolderMapping
 } from './project-folder-mappings'
@@ -770,26 +771,45 @@ export const clientProjectService = {
     return match ? toProject(match) : null
   },
 
+  /** Changes when the set of unassigned sessions does, whoever saved them. */
+  unassignedSessionsKey(): string {
+    const row = getDb()
+      .select({ key: sql<string>`count(*) || ':' || coalesce(sum(${sessions.id}), 0)` })
+      .from(sessions)
+      .where(and(activeSessionCondition, isNull(sessions.projectId)))
+      .get()
+    return row?.key ?? ''
+  },
+
   /** Attribute only unassigned work using this computer's current mappings. */
   attributeSessions(): number {
     const db = getDb()
     const explicitAssignments = explicitAssignmentSessionIds(db)
     const candidates = db
-      .select()
+      .select({ id: sessions.id, projectPath: sessions.projectPath })
       .from(sessions)
-      .where(activeSessionCondition)
+      .where(and(activeSessionCondition, isNull(sessions.projectId)))
       .all()
-      .filter((session) => session.projectId == null && !explicitAssignments.has(session.id))
+      .filter((session) => !explicitAssignments.has(session.id))
+    // Many sessions share a folder, and resolving one walks the file system.
+    const matches = new Map<string, Project | null>()
+    const resolveMatch = (projectPath: string): Project | null => {
+      const known = matches.get(projectPath)
+      if (known !== undefined) return known
+      const canonical = mainProjectPath(projectPath)
+      if (canonical !== normalizePath(projectPath)) this.autoCreateProject(canonical)
+      let match = this.findProjectByDirectory(projectPath)
+      if (!match && this.resolveMarkedFolder(projectPath)) {
+        match = this.findProjectByDirectory(projectPath)
+      }
+      matches.set(projectPath, match)
+      return match
+    }
     let count = 0
     db.transaction((tx) => {
-      for (const session of candidates) {
-        const canonical = mainProjectPath(session.projectPath)
-        if (canonical !== normalizePath(session.projectPath)) this.autoCreateProject(canonical)
-        let match = this.findProjectByDirectory(session.projectPath)
-        if (!match && this.resolveMarkedFolder(session.projectPath)) {
-          match = this.findProjectByDirectory(session.projectPath)
-        }
-        if (!match) continue
+      const assign = (session: (typeof candidates)[number]): boolean => {
+        const match = resolveMatch(session.projectPath)
+        if (!match) return false
         journalSessionMutations(tx, [session.id], () => {
           tx.update(sessions)
             .set({
@@ -801,6 +821,14 @@ export const clientProjectService = {
             .run()
         })
         count++
+        return true
+      }
+      const revision = projectFolderMappingRevision()
+      const unmatched = candidates.filter((session) => !assign(session))
+      // A worktree can create or link its main folder after that folder's own sessions were tried.
+      if (projectFolderMappingRevision() !== revision) {
+        matches.clear()
+        unmatched.forEach(assign)
       }
     })
     log.info(`Attributed ${count} sessions to projects`)

@@ -99,6 +99,10 @@ export function initializeDatabase(): void {
 
   sqlite = new Database(dbPath)
   sqlite.pragma('journal_mode = WAL')
+  // SQLite's default 2 MB cache is far too small for a database that can exceed 2 GB. 64 MB halved
+  // heavy reads. synchronous stays FULL: invoices and manual entries can't be rebuilt after a crash.
+  sqlite.pragma('cache_size = -65536')
+  sqlite.pragma('journal_size_limit = 67108864')
 
   db = drizzle(sqlite, { schema })
 

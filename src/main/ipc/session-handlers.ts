@@ -26,6 +26,7 @@ import {
 import { ipcSuccess, ipcError, AppError, type IpcResult } from '../../shared/types/ipc'
 import type {
   Session,
+  SessionDirectory,
   SessionFilters,
   ScanResult,
   PromptTiming,
@@ -144,7 +145,11 @@ export function registerSessionHandlers(): void {
     async (_event, filters?: SessionFilters): Promise<IpcResult<Session[]>> => {
       try {
         const rows = sessionService.getAllSessions(filters)
-        return ipcSuccess(withSourceMachines(getDb(), rows).map(mapSession))
+        return ipcSuccess(
+          (filters?.includeSourceMachines ? withSourceMachines(getDb(), rows) : rows).map(
+            mapSession
+          )
+        )
       } catch (error) {
         log.error('IPC session:getAll failed:', error)
         return ipcError('SESSION_GET_ALL_ERROR', String(error))
@@ -244,6 +249,15 @@ export function registerSessionHandlers(): void {
     } catch (error) {
       log.error('IPC session:scanAndRebuild failed:', error)
       return ipcError('SESSION_SCAN_REBUILD_ERROR', String(error))
+    }
+  })
+
+  ipcMain.handle('session:getDirectories', async (): Promise<IpcResult<SessionDirectory[]>> => {
+    try {
+      return ipcSuccess(sessionService.getSessionDirectories())
+    } catch (error) {
+      log.error('IPC session:getDirectories failed:', error)
+      return ipcError('SESSION_GET_DIRECTORIES_ERROR', String(error))
     }
   })
 

@@ -12,6 +12,9 @@ export default defineConfig({
     globals: true,
     environment: 'happy-dom',
     include: ['src/**/*.test.{ts,tsx}'],
-    setupFiles: ['src/renderer/src/test-setup.ts']
+    setupFiles: ['src/renderer/src/test-setup.ts'],
+    // Database tests take over 5 s on GitHub's runners.
+    testTimeout: 30_000,
+    hookTimeout: 30_000
   }
 })

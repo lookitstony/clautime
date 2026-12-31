@@ -12,6 +12,7 @@ vi.mock('./client-project-service', () => ({
   clientProjectService: {
     autoCreateProject: vi.fn(),
     attributeSessions: vi.fn(),
+    unassignedSessionsKey: vi.fn(() => '0'),
     findProjectByDirectory: vi.fn(),
     setDiscoveredProjectListener: vi.fn()
   }
@@ -24,6 +25,8 @@ vi.mock('../parsers/codex-parser', () => ({
   readCodexSessionMeta: vi.fn(async () => ({ cwd: 'C:\\repo\\.claude\\worktrees\\feature' }))
 }))
 const { fileWatcherService } = await import('./file-watcher-service')
+const { clientProjectService } = await import('./client-project-service')
+const { projectFolderMappingRevision } = await import('./project-folder-mappings')
 const { sessionService } = await import('./session-service')
 const { readCodexSessionMeta } = await import('../parsers/codex-parser')
 const { gitService } = await import('./git-service')
@@ -194,4 +197,50 @@ it('reports the startup import as loading until sessions are imported and attrib
     state: 'ready',
     finishedAt: expect.any(String)
   })
+})
+
+it('retries a Claude project whose change arrived during another scan, once', async () => {
+  const file = 'C:\\claude\\projects\\C--repo\\a.jsonl'
+  sessionService._scanInProgress = true
+  fileWatcherService._debouncedScan(file)
+  await vi.advanceTimersByTimeAsync(20_000)
+  fileWatcherService._debouncedScan(file.replace('a.jsonl', 'b.jsonl'))
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(fileWatcherService._runIncrementalScan).not.toHaveBeenCalled()
+  sessionService._scanInProgress = false
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(fileWatcherService._runIncrementalScan).toHaveBeenCalledExactlyOnceWith('C--repo')
+})
+
+it('matches sessions to projects only after a scan or folder link changed something', async () => {
+  vi.mocked(fileWatcherService._runIncrementalScan).mockRestore()
+  vi.spyOn(fileWatcherService, '_notifyRenderer').mockReturnValue()
+  const attribute = vi.mocked(clientProjectService.attributeSessions).mockReset()
+  const scan = (updatedFiles: number): Promise<void> => {
+    vi.mocked(sessionService.scanSessions).mockResolvedValueOnce({
+      newSessions: 0,
+      updatedFiles,
+      totalFiles: 1,
+      durationMs: 1,
+      attributedCount: 0
+    })
+    return fileWatcherService._runIncrementalScan('C--repo')
+  }
+  fileWatcherService._attributedMappingRevision = projectFolderMappingRevision()
+  fileWatcherService._unassignedKey = '0'
+  await scan(0)
+  expect(attribute).not.toHaveBeenCalled()
+  await scan(1)
+  expect(attribute).toHaveBeenCalledTimes(1)
+  fileWatcherService._attributedMappingRevision = -1 // a folder was linked since the last match
+  await scan(0)
+  expect(attribute).toHaveBeenCalledTimes(2)
+  await scan(0)
+  expect(attribute).toHaveBeenCalledTimes(2)
+  // Sessions a failed scan or a history recheck saved without matching them.
+  vi.mocked(clientProjectService.unassignedSessionsKey).mockReturnValue('1')
+  await scan(0)
+  expect(attribute).toHaveBeenCalledTimes(3)
+  await scan(0)
+  expect(attribute).toHaveBeenCalledTimes(3)
 })

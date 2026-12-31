@@ -3,6 +3,7 @@ import type { IpcResult } from '../shared/types/ipc'
 import type { SourcedText } from '../shared/types/text-source'
 import type {
   Session,
+  SessionDirectory,
   SessionFilters,
   ScanResult,
   SessionScanError,
@@ -93,6 +94,7 @@ interface SessionsApi {
   rebuild(): Promise<IpcResult<ScanResult>>
   scanAndRebuild(): Promise<IpcResult<ScanResult>>
   getAll(filters?: SessionFilters): Promise<IpcResult<Session[]>>
+  getDirectories(): Promise<IpcResult<SessionDirectory[]>>
   getById(id: number): Promise<IpcResult<Session | null>>
   getPromptTimings(sessionId: number): Promise<IpcResult<PromptTiming[]>>
   update(id: number, data: UpdateSession): Promise<IpcResult<Session>>

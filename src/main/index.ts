@@ -104,6 +104,8 @@ function createWindow(): void {
     minWidth: 800,
     minHeight: 600,
     show: false,
+    // Matches --background-primary; Electron fills the window with white until the page paints.
+    backgroundColor: '#16162a',
     frame: false,
     autoHideMenuBar: true,
     icon,
