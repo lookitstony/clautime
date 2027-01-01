@@ -109,11 +109,18 @@ export function useTodayCost(): string | null {
   return total.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
 }
 
+/** Loads once, then main sends every window the same update every few seconds. */
 export function useProjectStatuses() {
+  const queryClient = useQueryClient()
+  useEffect(() => {
+    return window.api.live.onProjectStatuses((statuses) => {
+      queryClient.setQueryData(['live', 'statuses'], statuses)
+    })
+  }, [queryClient])
+
   return useQuery({
     queryKey: ['live', 'statuses'],
-    queryFn: fetchProjectStatuses,
-    refetchInterval: 15000
+    queryFn: fetchProjectStatuses
   })
 }
 

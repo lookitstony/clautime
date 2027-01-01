@@ -254,6 +254,25 @@ const api = {
   live: {
     getTodayStats: () => ipcRenderer.invoke('live:getTodayStats'),
     getProjectStatuses: () => ipcRenderer.invoke('live:getProjectStatuses'),
+    onProjectStatuses: (
+      callback: (statuses: import('../shared/types/live').ProjectLiveStatus[]) => void
+    ) => {
+      const channel = 'live:projectStatuses'
+      const handler = (
+        _event: unknown,
+        statuses: import('../shared/types/live').ProjectLiveStatus[]
+      ): void => callback(statuses)
+      ipcRenderer.on(channel, handler)
+      if (ipcRenderer.listenerCount(channel) === 1) {
+        void ipcRenderer.invoke('live:setStatusUpdates', true)
+      }
+      return () => {
+        ipcRenderer.removeListener(channel, handler)
+        if (ipcRenderer.listenerCount(channel) === 0) {
+          void ipcRenderer.invoke('live:setStatusUpdates', false)
+        }
+      }
+    },
     setWatching: (projectId: number, enabled: boolean) =>
       ipcRenderer.invoke('live:setWatching', projectId, enabled),
     getAlertConfig: (projectId: number) => ipcRenderer.invoke('live:getAlertConfig', projectId),

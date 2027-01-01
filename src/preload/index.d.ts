@@ -186,6 +186,7 @@ interface ReportsApi {
 interface LiveApi {
   getTodayStats(): Promise<IpcResult<TodayStats>>
   getProjectStatuses(): Promise<IpcResult<ProjectLiveStatus[]>>
+  onProjectStatuses(callback: (statuses: ProjectLiveStatus[]) => void): () => void
   setWatching(projectId: number, enabled: boolean): Promise<IpcResult<void>>
   getAlertConfig(projectId: number): Promise<IpcResult<ProjectAlertConfig>>
   setAlertConfig(projectId: number, alertSound: string): Promise<IpcResult<void>>

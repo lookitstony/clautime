@@ -888,6 +888,10 @@ export const mockApi = {
   live: {
     getTodayStats: () => ok(todayStats()),
     getProjectStatuses: () => ok(liveStatuses()),
+    onProjectStatuses: (callback: (statuses: ProjectLiveStatus[]) => void) => {
+      const id = setInterval(() => callback(liveStatuses()), 5000)
+      return () => clearInterval(id)
+    },
     setWatching: (projectId: number, enabled: boolean) => {
       const s = watchState.get(projectId) ?? { isWatching: false, alertSound: 'system' }
       s.isWatching = enabled
