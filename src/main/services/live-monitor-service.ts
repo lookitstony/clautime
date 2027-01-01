@@ -3,7 +3,7 @@ import { getLocalDeviceSession } from './device-context'
 import { open, stat, readdir } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
-import { Notification, shell } from 'electron'
+import { BrowserWindow, Notification, shell, type WebContents } from 'electron'
 import { eq, gte, and, count, or, isNull, notInArray } from 'drizzle-orm'
 import log from 'electron-log/main.js'
 import { getDb } from '../db'
@@ -16,7 +16,7 @@ import { gitCommits } from '../db/schema/git-commits'
 import { settingsService } from './settings-service'
 import { currentReportingDate } from './reporting-calendar'
 import { clientProjectService } from './client-project-service'
-import { getClaudeConfigDirs } from './discovery-service'
+import { liveFileTracker } from './live-file-tracker'
 import { encodeProjectPath } from './session-detector'
 import { mainProjectPath, mainProjectEncoded } from './worktree-paths'
 import {
@@ -31,6 +31,7 @@ import { clientAlias, projectAlias } from '../../shared/presentation-alias'
 import type { TodayStats, ProjectLiveStatus, ProjectAlertConfig } from '../../shared/types/live'
 
 const DEFAULT_IDLE_TIMEOUT_MINUTES = 15
+const STATUS_PUSH_MS = 5000
 
 function getTodayMidnightISO(): string {
   const now = currentReportingDate(new Date())
@@ -81,6 +82,10 @@ function computeHumanMinutes(intervals: { startedAt: string; endedAt: string }[]
 
 export const liveMonitorService = {
   _monitorInterval: null as ReturnType<typeof setInterval> | null,
+  _statusInterval: null as ReturnType<typeof setInterval> | null,
+  _statusPushRunning: false,
+  // Windows currently showing project statuses; they share one update
+  _statusWindows: new Set<WebContents>(),
   _alertedGaps: new Map<number, string>(),
   _promptTimestampCache: new Map<
     string,
@@ -100,11 +105,10 @@ export const liveMonitorService = {
   _wasProcessing: new Map<number, boolean>(),
   // Processing holdover: bridges brief gaps (e.g. during compaction) where no files are written
   _lastActiveAt: new Map<string, number>(),
-  // Short-lived shared result for the (expensive) prompt-timestamp FS walk. The
-  // monitor interval, the renderer poll, and every widget poll all call this;
-  // without sharing they each walk 100+ project dirs across every profile,
-  // saturating the main thread. In-flight + TTL dedup collapses overlapping and
-  // rapid calls into one walk. Safe: this is seconds-granularity display data.
+  // Short-lived shared result for the prompt-timestamp file checks. The monitor
+  // interval, the status push and direct status requests all call this; in-flight
+  // + TTL dedup collapses overlapping and rapid calls into one pass.
+  // Safe: this is seconds-granularity display data.
   _promptTsCache: null as {
     at: number
     value: Map<string, { lastPromptAt: string; isProcessing: boolean }>
@@ -278,6 +282,16 @@ export const liveMonitorService = {
       }
     }
 
+    const commitCounts = new Map(
+      db
+        .select({ projectId: gitCommits.projectId, count: count() })
+        .from(gitCommits)
+        .where(gte(gitCommits.committedAt, todayMidnight))
+        .groupBy(gitCommits.projectId)
+        .all()
+        .map((row) => [row.projectId, row.count])
+    )
+
     // Build result: projects with today sessions OR active JSONL files
     const results: ProjectLiveStatus[] = []
 
@@ -323,13 +337,6 @@ export const liveMonitorService = {
         0
       )
 
-      const todayCommits = db
-        .select()
-        .from(gitCommits)
-        .where(eq(gitCommits.projectId, p.projectId))
-        .all()
-        .filter((c) => c.committedAt >= todayMidnight)
-
       results.push({
         projectId: p.projectId,
         projectName: presentationMode ? p.stageName || projectAlias(p.projectId) : p.projectName,
@@ -346,14 +353,14 @@ export const liveMonitorService = {
         sessionCount: projectSessions.length,
         totalPrompts,
         totalTokens,
-        totalCommits: todayCommits.length
+        totalCommits: commitCounts.get(p.projectId) ?? 0
       })
     }
 
     return results
   },
 
-  /** ~4s in-flight + TTL dedup wrapper around the FS walk (see _promptTsCache). */
+  /** ~4s in-flight + TTL dedup wrapper around the file checks (see _promptTsCache). */
   async getLatestPromptTimestamps(): Promise<
     Map<string, { lastPromptAt: string; isProcessing: boolean }>
   > {
@@ -381,12 +388,8 @@ export const liveMonitorService = {
   > {
     const result = new Map<string, { lastPromptAt: string; isProcessing: boolean }>()
 
-    // Claude tracking off — skip its live scan (and the readdir of home that
-    // getClaudeConfigDirs does) entirely rather than resolving dirs first.
+    // Claude tracking off — skip its live scan entirely.
     if (!isProviderEnabled('claude')) return result
-
-    const override = settingsService.getSetting('claude_dir')
-    const configDirs = override ? [override] : await getClaudeConfigDirs()
 
     // The same encoded project dir can surface from multiple sources — several
     // config profiles (one account per client), or Claude and Codex running in
@@ -425,162 +428,113 @@ export const liveMonitorService = {
       this._lastEvictionDate = todayDate
     }
 
-    for (const configDir of configDirs) {
-      const projectsDir = join(configDir, 'projects')
-      log.debug(`getLatestPromptTimestamps: scanning ${projectsDir}`)
-
-      let projectDirs: import('node:fs').Dirent<string>[]
+    const activeDirs = await liveFileTracker.activeDirs(
+      settingsService.getSetting('claude_dir') || null,
+      todayStart,
+      now.getTime()
+    )
+    for (const { dirName, files } of activeDirs) {
       try {
-        projectDirs = await readdir(projectsDir, { withFileTypes: true, encoding: 'utf8' })
-      } catch {
-        continue
-      }
+        // Check ALL today's JSONL files for activity (not just the latest).
+        // When Agent subagents or compaction run, they write to separate JSONL files.
+        // We need to detect activity across ALL files in the project dir tree.
+        let latestFile: string | null = null
+        let latestMtime = 0
+        let latestAnyMtime = 0 // Across ALL files including subagents
+        let anyRecentlyWritten = false
+        let subagentRecentlyWritten = false
 
-      for (const dir of projectDirs) {
-        if (!dir.isDirectory()) continue
-
-        const projectPath = join(projectsDir, dir.name)
-        try {
-          const entries = await readdir(projectPath, { withFileTypes: true, encoding: 'utf8' })
-          const jsonlFiles = entries.filter((e) => e.isFile() && e.name.endsWith('.jsonl'))
-
-          // Also scan subagent JSONL files (in {conversation-id}/subagents/ dirs).
-          // These include Agent tool subagents AND compaction sidechains, which write
-          // to separate files while the main conversation JSONL stays idle.
-          for (const entry of entries) {
-            if (!entry.isDirectory()) continue
-            try {
-              const subagentsDir = join(projectPath, entry.name, 'subagents')
-              const subEntries = await readdir(subagentsDir, {
-                withFileTypes: true,
-                encoding: 'utf8'
-              })
-              for (const sub of subEntries) {
-                if (sub.isFile() && sub.name.endsWith('.jsonl')) {
-                  const composedName = join(entry.name, 'subagents', sub.name)
-                  // Push with adjusted path info for stat checking below
-                  jsonlFiles.push({ ...sub, name: composedName } as typeof sub)
-                }
-              }
-            } catch {
-              // No subagents dir — normal
-            }
+        for (const { path: fp, isSubagent: isSubagentFile, mtime } of files) {
+          // Track mtime changes for EACH file to detect active writing
+          const prev = this._lastMtimeChange.get(fp)
+          if (!prev || prev.prevMtime !== mtime) {
+            this._lastMtimeChange.set(fp, { prevMtime: mtime, changedAt: now.getTime() })
+          }
+          const lastChanged = this._lastMtimeChange.get(fp)!.changedAt
+          if (now.getTime() - lastChanged < 30_000) {
+            anyRecentlyWritten = true
+            if (isSubagentFile) subagentRecentlyWritten = true
           }
 
-          // Check ALL today's JSONL files for activity (not just the latest).
-          // When Agent subagents or compaction run, they write to separate JSONL files.
-          // We need to detect activity across ALL files in the project dir tree.
-          let latestFile: string | null = null
-          let latestMtime = 0
-          let latestAnyMtime = 0 // Across ALL files including subagents
-          let anyRecentlyWritten = false
-          let subagentRecentlyWritten = false
+          // Track most recent mtime across ALL files (including subagents)
+          if (mtime > latestAnyMtime) latestAnyMtime = mtime
 
-          for (const entry of jsonlFiles) {
-            const fp = join(projectPath, entry.name)
-            const isSubagentFile = entry.name.includes('/') || entry.name.includes('\\')
-            try {
-              const s = await stat(fp)
-              const mtime = s.mtime.getTime()
-              if (mtime < todayStart) continue
+          // Only track top-level JSONL files as "latest" for state machine reading.
+          // Subagent files contribute to anyRecentlyWritten but not awaitingResponse.
+          if (!isSubagentFile && mtime > latestMtime) {
+            latestMtime = mtime
+            latestFile = fp
+          }
+        }
 
-              // Track mtime changes for EACH file to detect active writing
-              const prev = this._lastMtimeChange.get(fp)
-              if (!prev || prev.prevMtime !== mtime) {
-                this._lastMtimeChange.set(fp, { prevMtime: mtime, changedAt: now.getTime() })
-              }
-              const lastChanged = this._lastMtimeChange.get(fp)!.changedAt
-              if (now.getTime() - lastChanged < 30_000) {
-                anyRecentlyWritten = true
-                if (isSubagentFile) subagentRecentlyWritten = true
-              }
+        if (!latestFile) continue
 
-              // Track most recent mtime across ALL files (including subagents)
-              if (mtime > latestAnyMtime) latestAnyMtime = mtime
+        // Use latestAnyMtime (includes subagent files) for staleness — covers gaps
+        // where main JSONL is old but subagent files were written recently.
+        // 3min window bridges compaction gaps (sidechain finishes before main JSONL rewrite).
+        // Post-compaction false positives handled by consecutive user-prompt detection in tailRead.
+        const recentlyModifiedAny = now.getTime() - latestAnyMtime < 3 * 60_000
 
-              // Only track top-level JSONL files as "latest" for state machine reading.
-              // Subagent files contribute to anyRecentlyWritten but not awaitingResponse.
-              if (!isSubagentFile) {
-                if (mtime > latestMtime) {
-                  latestMtime = mtime
-                  latestFile = fp
-                }
-              }
-            } catch {
-              continue
+        // Check cache — only reuse if mtime unchanged
+        const cacheKey = latestFile
+        const cached = this._promptTimestampCache.get(cacheKey)
+        if (cached && cached.mtime === latestMtime) {
+          // Show processing if ANY of these are true:
+          // 1. Main JSONL was written to in the last 30s (active tool calls)
+          // 2. State machine says awaiting/processing AND file modified recently
+          //    - tool-pending uses 30s window (permission prompts should go green quickly)
+          //    - awaiting/processing uses 3min window (bridges compaction gaps)
+          // 3. A subagent file is actively being written (background agents/compaction)
+          const awaitingWindow =
+            cached.state === 'tool-pending' ? anyRecentlyWritten : recentlyModifiedAny
+          let fileIsActive =
+            anyRecentlyWritten ||
+            (cached.awaitingResponse && awaitingWindow) ||
+            subagentRecentlyWritten
+          // Processing holdover: if we were active within last 15s, stay active to bridge gaps (e.g. compaction pauses)
+          if (fileIsActive) {
+            this._lastActiveAt.set(dirName, now.getTime())
+          } else {
+            const lastActive = this._lastActiveAt.get(dirName)
+            if (lastActive && now.getTime() - lastActive < 15_000) {
+              fileIsActive = true
             }
           }
-
-          if (!latestFile) continue
-
-          // Use latestAnyMtime (includes subagent files) for staleness — covers gaps
-          // where main JSONL is old but subagent files were written recently.
-          // 3min window bridges compaction gaps (sidechain finishes before main JSONL rewrite).
-          // Post-compaction false positives handled by consecutive user-prompt detection in tailRead.
-          const recentlyModifiedAny = now.getTime() - latestAnyMtime < 3 * 60_000
-
-          // Check cache — only reuse if mtime unchanged
-          const cacheKey = latestFile
-          const cached = this._promptTimestampCache.get(cacheKey)
-          if (cached && cached.mtime === latestMtime) {
-            // Show processing if ANY of these are true:
-            // 1. Main JSONL was written to in the last 30s (active tool calls)
-            // 2. State machine says awaiting/processing AND file modified recently
-            //    - tool-pending uses 30s window (permission prompts should go green quickly)
-            //    - awaiting/processing uses 3min window (bridges compaction gaps)
-            // 3. A subagent file is actively being written (background agents/compaction)
-            const awaitingWindow =
-              cached.state === 'tool-pending' ? anyRecentlyWritten : recentlyModifiedAny
-            let fileIsActive =
-              anyRecentlyWritten ||
-              (cached.awaitingResponse && awaitingWindow) ||
-              subagentRecentlyWritten
-            // Processing holdover: if we were active within last 15s, stay active to bridge gaps (e.g. compaction pauses)
-            if (fileIsActive) {
-              this._lastActiveAt.set(dir.name, now.getTime())
-            } else {
-              const lastActive = this._lastActiveAt.get(dir.name)
-              if (lastActive && now.getTime() - lastActive < 15_000) {
-                fileIsActive = true
-              }
-            }
-            setResult(dir.name, { lastPromptAt: cached.lastPromptAt, isProcessing: fileIsActive })
-            continue
-          }
-
-          // Tail-read last chunk — use 64KB to handle large assistant responses
-          const { lastPromptAt, awaitingResponse, state } = await tailReadLastPrompt(latestFile)
-          // Fall back to file mtime if user-prompt not found in tail chunk
-          // (happens when assistant/tool messages are so large they fill the 512KB window)
-          const effectivePromptAt = lastPromptAt ?? new Date(latestMtime).toISOString()
-          if (lastPromptAt || awaitingResponse || anyRecentlyWritten || subagentRecentlyWritten) {
-            this._promptTimestampCache.set(cacheKey, {
-              mtime: latestMtime,
-              lastPromptAt: effectivePromptAt,
-              awaitingResponse,
-              state
-            })
-            // tool-pending with no recent writes = permission prompt (use 30s window)
-            // awaiting/processing = Claude actively working (use 3min window for compaction gaps)
-            const awaitingWindow =
-              state === 'tool-pending' ? anyRecentlyWritten : recentlyModifiedAny
-            let fileIsActive =
-              anyRecentlyWritten || (awaitingResponse && awaitingWindow) || subagentRecentlyWritten
-            // Processing holdover: if we were active within last 15s, stay active to bridge gaps (e.g. compaction pauses)
-            if (fileIsActive) {
-              this._lastActiveAt.set(dir.name, now.getTime())
-            } else {
-              const lastActive = this._lastActiveAt.get(dir.name)
-              if (lastActive && now.getTime() - lastActive < 15_000) {
-                fileIsActive = true
-              }
-            }
-            setResult(dir.name, { lastPromptAt: effectivePromptAt, isProcessing: fileIsActive })
-          }
-        } catch (err) {
-          log.debug(`getLatestPromptTimestamps: error scanning ${dir.name}:`, err)
+          setResult(dirName, { lastPromptAt: cached.lastPromptAt, isProcessing: fileIsActive })
           continue
         }
+
+        // Tail-read last chunk — use 64KB to handle large assistant responses
+        const { lastPromptAt, awaitingResponse, state } = await tailReadLastPrompt(latestFile)
+        // Fall back to file mtime if user-prompt not found in tail chunk
+        // (happens when assistant/tool messages are so large they fill the 512KB window)
+        const effectivePromptAt = lastPromptAt ?? new Date(latestMtime).toISOString()
+        if (lastPromptAt || awaitingResponse || anyRecentlyWritten || subagentRecentlyWritten) {
+          this._promptTimestampCache.set(cacheKey, {
+            mtime: latestMtime,
+            lastPromptAt: effectivePromptAt,
+            awaitingResponse,
+            state
+          })
+          // tool-pending with no recent writes = permission prompt (use 30s window)
+          // awaiting/processing = Claude actively working (use 3min window for compaction gaps)
+          const awaitingWindow = state === 'tool-pending' ? anyRecentlyWritten : recentlyModifiedAny
+          let fileIsActive =
+            anyRecentlyWritten || (awaitingResponse && awaitingWindow) || subagentRecentlyWritten
+          // Processing holdover: if we were active within last 15s, stay active to bridge gaps (e.g. compaction pauses)
+          if (fileIsActive) {
+            this._lastActiveAt.set(dirName, now.getTime())
+          } else {
+            const lastActive = this._lastActiveAt.get(dirName)
+            if (lastActive && now.getTime() - lastActive < 15_000) {
+              fileIsActive = true
+            }
+          }
+          setResult(dirName, { lastPromptAt: effectivePromptAt, isProcessing: fileIsActive })
+        }
+      } catch (err) {
+        log.debug(`getLatestPromptTimestamps: error scanning ${dirName}:`, err)
+        continue
       }
     }
 
@@ -690,11 +644,43 @@ export const liveMonitorService = {
     }
   },
 
+  /** A window started or stopped showing project statuses. */
+  setStatusUpdates(contents: WebContents, enabled: boolean): void {
+    if (enabled) this._statusWindows.add(contents)
+    else this._statusWindows.delete(contents)
+  },
+
+  /** Work out the statuses once and send them to every on-screen window showing them. */
+  async _pushStatuses(): Promise<void> {
+    if (this._statusPushRunning) return
+    const onScreen = (): WebContents[] =>
+      [...this._statusWindows].filter((contents) => {
+        if (contents.isDestroyed()) {
+          this._statusWindows.delete(contents)
+          return false
+        }
+        const win = BrowserWindow.fromWebContents(contents)
+        return win != null && win.isVisible() && !win.isMinimized()
+      })
+    if (onScreen().length === 0) return
+
+    this._statusPushRunning = true
+    try {
+      const statuses = await this.getProjectLiveStatuses()
+      for (const contents of onScreen()) contents.send('live:projectStatuses', statuses)
+    } catch (err) {
+      log.warn('Live status update failed:', err)
+    } finally {
+      this._statusPushRunning = false
+    }
+  },
+
   startMonitoring(intervalMs: number): void {
     if (this._monitorInterval) return
 
     log.info(`Starting live monitor (interval: ${intervalMs}ms)`)
 
+    this._statusInterval = setInterval(() => void this._pushStatuses(), STATUS_PUSH_MS)
     this._monitorInterval = setInterval(async () => {
       const tickStart = Date.now()
       try {
@@ -899,6 +885,10 @@ export const liveMonitorService = {
   },
 
   stopMonitoring(): void {
+    if (this._statusInterval) {
+      clearInterval(this._statusInterval)
+      this._statusInterval = null
+    }
     if (this._monitorInterval) {
       clearInterval(this._monitorInterval)
       this._monitorInterval = null

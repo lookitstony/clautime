@@ -2,7 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { Bell, BellOff, Play, Pause, Square, X } from 'lucide-react'
 import { QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryClient } from '@/lib/query-client'
-import { useSetWatching, useLiveBroadcastSync } from './use-live'
+import { useSetWatching, useLiveBroadcastSync, useProjectStatuses } from './use-live'
 import { useLiveStore } from '@/stores/use-live-store'
 
 /** Convert "2h 15m" / "45m" / "3h" to "HH:MM" */
@@ -219,15 +219,7 @@ const glowStyles: Record<GlowState, React.CSSProperties> = {
 
 function WidgetContent({ projectId }: { projectId: number }): React.JSX.Element {
   useLiveBroadcastSync()
-  const { data: projects } = useQuery({
-    queryKey: ['live', 'statuses'],
-    queryFn: async () => {
-      const result = await window.api.live.getProjectStatuses()
-      if (!result.success) throw new Error(result.error.message)
-      return result.data
-    },
-    refetchInterval: 5000
-  })
+  const { data: projects } = useProjectStatuses()
   const activeTimer = useLiveStore((s) => s.activeTimer)
   const setWatching = useSetWatching()
   const qc = useQueryClient()

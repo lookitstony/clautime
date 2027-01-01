@@ -33,6 +33,14 @@ export function registerLiveHandlers(): void {
   })
 
   ipcMain.handle(
+    'live:setStatusUpdates',
+    async (event, enabled: boolean): Promise<IpcResult<void>> => {
+      liveMonitorService.setStatusUpdates(event.sender, enabled)
+      return ipcSuccess(undefined)
+    }
+  )
+
+  ipcMain.handle(
     'live:setWatching',
     async (_event, projectId: number, enabled: boolean): Promise<IpcResult<void>> => {
       try {

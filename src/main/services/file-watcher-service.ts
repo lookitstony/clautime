@@ -18,6 +18,7 @@ import { getCodexSessionsDir, readCodexSessionMeta } from '../parsers/codex-pars
 import { mainProjectPath } from './worktree-paths'
 import { setMarkedFolderListener } from './project-folder-marker'
 import { projectFolderMappingRevision } from './project-folder-mappings'
+import { liveFileTracker } from './live-file-tracker'
 import { isProviderEnabled } from './provider-tracking'
 import { isExcludedProjectDir, isExcludedProjectPath } from '../../shared/paths'
 import type { Project } from '../../shared/types/client-project'
@@ -74,13 +75,16 @@ export const fileWatcherService = {
 
       try {
         const watcher = watch(projectsDir, { recursive: true }, (_eventType, filename) => {
+          liveFileTracker.noteChange(projectsDir, filename)
           if (!filename) return
           this._handleChange(projectsDir, filename)
         })
         watcher.on('error', (err) => {
           log.warn(`File watcher error (${projectsDir}):`, err)
+          liveFileTracker.setWatched(projectsDir, false)
         })
         this._watchers.push(watcher)
+        liveFileTracker.setWatched(projectsDir, true)
         log.info(`File watcher started on: ${projectsDir}`)
       } catch (err) {
         log.warn(`File watcher: failed to start on ${projectsDir}:`, err)
@@ -115,6 +119,7 @@ export const fileWatcherService = {
       watcher.close()
     }
     this._watchers = []
+    liveFileTracker.reset()
     for (const timer of this._debounceTimers.values()) {
       clearTimeout(timer)
     }
