@@ -11,6 +11,8 @@ export default defineConfig({
           index: resolve('src/main/index.ts'),
           // Parse worker runs session-file parsing off the main thread
           'parse-worker': resolve('src/main/workers/parse-worker.ts'),
+          // Finds and redacts secrets in transcripts of up to several hundred MB
+          'secret-scan-worker': resolve('src/main/workers/secret-scan-worker.ts'),
           'folder-sync-read-worker': resolve('src/main/workers/folder-sync-read-worker.ts')
         }
       }
