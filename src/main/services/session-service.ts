@@ -99,6 +99,9 @@ import type { ParsedSessionData, ParsedMessage, TokenUsage } from '../parsers/ty
 
 const DEFAULT_IDLE_TIMEOUT_MINUTES = 15
 
+/** Files parsed and saved together during a scan. */
+const SCAN_CHUNK = 8
+
 /**
  * Discover session files from every enabled provider, tagged by provider id so
  * the caller can log the per-provider split. Each provider owns how it finds and
@@ -484,8 +487,11 @@ export const sessionService = {
         .join(', ')})`
     )
 
-    // Backfill raw_messages on first scan if table is empty
-    await this._backfillIfNeeded(claudeDir, projectFilter)
+    // Without stored messages (a first run, or data from before they were stored) every file is due,
+    // whatever an earlier scan recorded.
+    const db = getDb()
+    if (!db.select({ id: rawMessages.id }).from(rawMessages).limit(1).get())
+      db.delete(scanState).run()
 
     // 2. Filter to only new/changed files (also collects file mtimes, sizes,
     // and the per-file consumed byte offsets for incremental parsing)
@@ -516,127 +522,137 @@ export const sessionService = {
 
     // 3. Parse changed files — off the main thread, and only appended bytes
     // for files whose consumed offset is known
-    const db = getDb()
     const entries = filesToProcess.map((path) => ({ path, providerId: providerForFile(path).id }))
-    const outcomes = await parseSessionFiles(entries, offsets)
-    // A file another program held for a moment can usually be read on a second try.
-    const failed = entries.flatMap((_, i) =>
-      outcomes[i].unreadable.length + outcomes[i].damaged.length > 0 ? [i] : []
-    )
-    if (failed.length > 0) await delay(250)
-    const retried = await parseSessionFiles(
-      failed.map((i) => entries[i]),
-      offsets
-    )
-    failed.forEach((i, n) => (outcomes[i] = retried[n]))
-
-    const parsedSessions: ParsedSessionData[] = []
     const damaged: string[] = []
-    /** Damaged files stay due for every scan, so billing keeps hearing about them. */
-    const incomplete = new Set<string>()
-    for (const [i, { data: p, ...failures }] of outcomes.entries()) {
-      const { path } = entries[i]
-      const hasFailed = failures.unreadable.length + failures.damaged.length > 0
-      // Codex has no excluded-dir convention — filter piped-swarm worktrees by
-      // cwd. An incremental tail may not contain a cwd line, so fall back to
-      // the cwd already stored for this file.
-      let cwd = p?.projectDirectory ?? storedCwdForFile(db, path)
-      if (!cwd && hasFailed)
-        cwd =
-          (
-            await providerForFile(path)
-              .readMeta(path)
-              .catch(() => null)
-          )?.cwd ?? null
-      if (cwd && isExcludedProjectPath(cwd)) continue
-      unreadable.push(...failures.unreadable)
-      damaged.push(...failures.damaged)
-      // Import nothing from a file until all of it can be read: a project or an earlier start that
-      // turns up later would not be applied to sessions already saved without it.
-      if (!p || failures.unreadable.length > 0) continue
-      if (hasFailed) incomplete.add(p.sourceFile)
-      parsedSessions.push(p)
-    }
-    if (unreadable.length + damaged.length > 0)
-      log.warn('Could not read during scan:', { unreadable, damaged })
-
-    // 4. Store raw messages in DB (with dedup)
-    await storeRawMessages(parsedSessions, false)
-
-    // Reconstruct and reconcile one source per turn so a startup backlog cannot
-    // monopolize the main loop. Keep each source's sessions and checkpoint atomic.
     let errors: SessionScanError[] = []
     let committedSessions = 0
     let updatedFiles = 0
     let detectedCount = 0
-    for (const p of parsedSessions) {
-      await yieldToMainLoop()
-      const reconstructed = reconstructParsedFromRaw(db, {
-        mainFiles: [p.sourceFile],
-        subFiles: Object.keys(p.fileOffsets ?? {}).filter((f) => f !== p.sourceFile)
-      })
-      // A reviewed policy may have changed while this scan yielded.
-      idleTimeoutMinutes = configuredIdleTimeout()
-      const fileDetected = detectConfiguredSessions(reconstructed, idleTimeoutMinutes).filter(
-        (d) => d.sourceFile === p.sourceFile
+    let parsedCount = 0
+    // A few files at a time: a first run can have thousands, too many to hold in memory at once.
+    for (let start = 0; start < entries.length; start += SCAN_CHUNK) {
+      const chunk = entries.slice(start, start + SCAN_CHUNK)
+      const outcomes = await parseSessionFiles(chunk, offsets)
+      // A file another program held for a moment can usually be read on a second try.
+      const failed = chunk.flatMap((_, i) =>
+        outcomes[i].unreadable.length + outcomes[i].damaged.length > 0 ? [i] : []
       )
-      detectedCount += fileDetected.length
-      const activity = reconstructed.find((file) => file.sourceFile === p.sourceFile)
-      try {
-        const reconciledCount = db.transaction((tx) => {
-          const activeCount =
-            retainedResolutionCount(tx, p.sourceFile, fileDetected, idleTimeoutMinutes, activity) ??
-            reconcileMappedSource(tx, fileDetected, p.sourceFile) ??
-            reconcileDetectedSessions(tx, fileDetected, p.sourceFile)
-          resolveReconciliationCase(tx, p.sourceFile)
-          const scanNow = new Date().toISOString()
-          for (const [filePath, consumed] of Object.entries(p.fileOffsets ?? {})) {
-            if (filePath === p.sourceFile) continue
-            tx.insert(scanState)
-              .values({
-                filePath,
-                lastModifiedAt: scanNow,
-                lastScannedAt: scanNow,
-                sessionCount: 0,
-                lastFileSize: consumed
-              })
-              .onConflictDoUpdate({ target: scanState.filePath, set: { lastFileSize: consumed } })
-              .run()
-          }
-          const checkpoint = {
-            lastModifiedAt: mtimes.get(p.sourceFile) ?? scanNow,
-            lastScannedAt: scanNow,
-            sessionCount: activeCount,
-            lastFileSize: p.fileOffsets?.[p.sourceFile] ?? fileSizes.get(p.sourceFile) ?? 0
-          }
-          if (!incomplete.has(p.sourceFile))
-            tx.insert(scanState)
-              .values({ filePath: p.sourceFile, ...checkpoint })
-              .onConflictDoUpdate({ target: scanState.filePath, set: checkpoint })
-              .run()
-          return activeCount
+      if (failed.length > 0) await delay(250)
+      const retried = await parseSessionFiles(
+        failed.map((i) => chunk[i]),
+        offsets
+      )
+      failed.forEach((i, n) => (outcomes[i] = retried[n]))
+
+      const parsedSessions: ParsedSessionData[] = []
+      /** Damaged files stay due for every scan, so billing keeps hearing about them. */
+      const incomplete = new Set<string>()
+      for (const [i, { data: p, ...failures }] of outcomes.entries()) {
+        const { path } = chunk[i]
+        const hasFailed = failures.unreadable.length + failures.damaged.length > 0
+        // Codex has no excluded-dir convention — filter piped-swarm worktrees by
+        // cwd. An incremental tail may not contain a cwd line, so fall back to
+        // the cwd already stored for this file.
+        let cwd = p?.projectDirectory ?? storedCwdForFile(db, path)
+        if (!cwd && hasFailed)
+          cwd =
+            (
+              await providerForFile(path)
+                .readMeta(path)
+                .catch(() => null)
+            )?.cwd ?? null
+        if (cwd && isExcludedProjectPath(cwd)) continue
+        unreadable.push(...failures.unreadable)
+        damaged.push(...failures.damaged)
+        // Import nothing from a file until all of it can be read: a project or an earlier start that
+        // turns up later would not be applied to sessions already saved without it.
+        if (!p || failures.unreadable.length > 0) continue
+        if (hasFailed) incomplete.add(p.sourceFile)
+        parsedSessions.push(p)
+      }
+      // 4. Store raw messages in DB (with dedup)
+      await storeRawMessages(parsedSessions)
+      parsedCount += parsedSessions.length
+
+      // Reconstruct and reconcile one source per turn so a startup backlog cannot
+      // monopolize the main loop. Keep each source's sessions and checkpoint atomic.
+      for (const p of parsedSessions) {
+        await yieldToMainLoop()
+        const reconstructed = reconstructParsedFromRaw(db, {
+          mainFiles: [p.sourceFile],
+          subFiles: Object.keys(p.fileOffsets ?? {}).filter((f) => f !== p.sourceFile)
         })
-        committedSessions += reconciledCount
-        updatedFiles++
-      } catch (error) {
-        if (!(error instanceof SessionReconciliationError)) throw error
-        db.transaction((tx) =>
-          recordReconciliationFailure(
-            tx,
-            p.sourceFile,
-            error.message,
-            fileDetected,
-            idleTimeoutMinutes,
-            activity,
-            error instanceof SessionMappingReconciliationError
-          )
+        // A reviewed policy may have changed while this scan yielded.
+        idleTimeoutMinutes = configuredIdleTimeout()
+        const fileDetected = detectConfiguredSessions(reconstructed, idleTimeoutMinutes).filter(
+          (d) => d.sourceFile === p.sourceFile
         )
-        errors.push({ sourceFile: p.sourceFile, message: error.message })
-        log.warn(error.message)
+        detectedCount += fileDetected.length
+        const activity = reconstructed.find((file) => file.sourceFile === p.sourceFile)
+        try {
+          const reconciledCount = db.transaction((tx) => {
+            const activeCount =
+              retainedResolutionCount(
+                tx,
+                p.sourceFile,
+                fileDetected,
+                idleTimeoutMinutes,
+                activity
+              ) ??
+              reconcileMappedSource(tx, fileDetected, p.sourceFile) ??
+              reconcileDetectedSessions(tx, fileDetected, p.sourceFile)
+            resolveReconciliationCase(tx, p.sourceFile)
+            const scanNow = new Date().toISOString()
+            for (const [filePath, consumed] of Object.entries(p.fileOffsets ?? {})) {
+              if (filePath === p.sourceFile) continue
+              tx.insert(scanState)
+                .values({
+                  filePath,
+                  lastModifiedAt: scanNow,
+                  lastScannedAt: scanNow,
+                  sessionCount: 0,
+                  lastFileSize: consumed
+                })
+                .onConflictDoUpdate({ target: scanState.filePath, set: { lastFileSize: consumed } })
+                .run()
+            }
+            const checkpoint = {
+              lastModifiedAt: mtimes.get(p.sourceFile) ?? scanNow,
+              lastScannedAt: scanNow,
+              sessionCount: activeCount,
+              lastFileSize: p.fileOffsets?.[p.sourceFile] ?? fileSizes.get(p.sourceFile) ?? 0
+            }
+            if (!incomplete.has(p.sourceFile))
+              tx.insert(scanState)
+                .values({ filePath: p.sourceFile, ...checkpoint })
+                .onConflictDoUpdate({ target: scanState.filePath, set: checkpoint })
+                .run()
+            return activeCount
+          })
+          committedSessions += reconciledCount
+          updatedFiles++
+        } catch (error) {
+          if (!(error instanceof SessionReconciliationError)) throw error
+          db.transaction((tx) =>
+            recordReconciliationFailure(
+              tx,
+              p.sourceFile,
+              error.message,
+              fileDetected,
+              idleTimeoutMinutes,
+              activity,
+              error instanceof SessionMappingReconciliationError
+            )
+          )
+          errors.push({ sourceFile: p.sourceFile, message: error.message })
+          log.warn(error.message)
+        }
       }
     }
+    if (unreadable.length + damaged.length > 0)
+      log.warn('Could not read during scan:', { unreadable, damaged })
 
-    log.info(`Detected ${detectedCount} sessions from ${parsedSessions.length} parsed files`)
+    log.info(`Detected ${detectedCount} sessions from ${parsedCount} parsed files`)
 
     // Include retained sources whose physical files were not part of this scan.
     errors = this.getReconciliationCases().map(({ sourceFile, message }) => ({
@@ -894,75 +910,6 @@ export const sessionService = {
     } finally {
       this._scanInProgress = false
     }
-  },
-
-  /**
-   * Backfill raw_messages from existing JSONL files on first run.
-   */
-  async _backfillIfNeeded(claudeDir?: string, projectFilter?: string[]): Promise<void> {
-    const db = getDb()
-    const count = db
-      .select({ count: sql<number>`count(*)` })
-      .from(rawMessages)
-      .get()
-    if (count && count.count > 0) return
-
-    log.info('Raw messages table empty — running backfill...')
-
-    const perProvider = await discoverFilesByProvider(claudeDir, projectFilter)
-    const allFiles = perProvider.flatMap((r) => r.files)
-    log.info(
-      `Backfill: parsing ${allFiles.length} JSONL files (${perProvider
-        .map((r) => `${r.files.length} ${r.id}`)
-        .join(', ')})`
-    )
-
-    // Parse off the main thread in small chunks — a backfill touches every
-    // file, and storing between chunks keeps peak memory bounded.
-    const BACKFILL_CHUNK = 5
-    const incomplete = new Set<string>()
-    const entries = allFiles.map((path) => ({ path, providerId: providerForFile(path).id }))
-    for (let i = 0; i < entries.length; i += BACKFILL_CHUNK) {
-      const parsed = await parseSessionFiles(entries.slice(i, i + BACKFILL_CHUNK), {})
-      for (const [n, { data: p, unreadable, damaged }] of parsed.entries()) {
-        // Left for the scan that follows, which reports them.
-        if (unreadable.length + damaged.length > 0) {
-          incomplete.add(entries[i + n].path)
-          continue
-        }
-        if (!p) continue
-        if (p.projectDirectory && isExcludedProjectPath(p.projectDirectory)) continue
-        await storeRawMessages([p])
-      }
-    }
-
-    // Legacy rows without source activity stay intact; do not invent messages.
-
-    // Update scanState lastFileSize for all processed files
-    for (const filePath of allFiles) {
-      if (incomplete.has(filePath)) continue
-      try {
-        const fileStat = await stat(filePath)
-        const scanNow = new Date().toISOString()
-        db.insert(scanState)
-          .values({
-            filePath,
-            lastModifiedAt: fileStat.mtime.toISOString(),
-            lastScannedAt: scanNow,
-            sessionCount: 0,
-            lastFileSize: fileStat.size
-          })
-          .onConflictDoUpdate({
-            target: scanState.filePath,
-            set: { lastFileSize: fileStat.size, lastScannedAt: scanNow }
-          })
-          .run()
-      } catch {
-        // File may no longer exist
-      }
-    }
-
-    log.info('Backfill complete')
   },
 
   /**
@@ -2005,10 +1952,7 @@ function prepareRawMessageWrites(db: ReturnType<typeof getDb>): {
 /**
  * Store raw messages and progress events in DB with dedup.
  */
-async function storeRawMessages(
-  parsedSessions: ParsedSessionData[],
-  persistOffsets = true
-): Promise<void> {
+async function storeRawMessages(parsedSessions: ParsedSessionData[]): Promise<void> {
   if (parsedSessions.length === 0) return
   const db = getDb()
   const writes = prepareRawMessageWrites(db)
@@ -2087,41 +2031,6 @@ async function storeRawMessages(
       for (const timestamp of parsed.subagentProgressTimestamps ?? [])
         writes.storeProgress({ sourceFile, timestamp, isSubagent: 1 })
     })
-
-    // Normal scans commit offsets with reconciliation; backfill persists here.
-    if (!persistOffsets) continue
-
-    // Persist consumed byte offsets (main + subagent files) so the next scan
-    // parses only appended data. Parsers without incremental support report no
-    // fileOffsets — fall back to the stat size for the main file, as before.
-    const offsetEntries: [string, number][] = parsed.fileOffsets
-      ? Object.entries(parsed.fileOffsets)
-      : []
-    if (offsetEntries.length === 0) {
-      try {
-        const fileStat = await stat(parsed.sourceFile)
-        offsetEntries.push([parsed.sourceFile, fileStat.size])
-      } catch {
-        // File may not exist (e.g., in tests)
-      }
-    }
-    const scanNow = new Date().toISOString()
-    for (const [filePath, consumed] of offsetEntries) {
-      if (typeof consumed !== 'number') continue
-      db.insert(scanState)
-        .values({
-          filePath,
-          lastModifiedAt: scanNow,
-          lastScannedAt: scanNow,
-          sessionCount: 0,
-          lastFileSize: consumed
-        })
-        .onConflictDoUpdate({
-          target: scanState.filePath,
-          set: { lastFileSize: consumed }
-        })
-        .run()
-    }
   }
 }
 
